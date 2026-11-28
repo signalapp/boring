@@ -173,7 +173,7 @@ fn get_boringssl_source_path(config: &Config) -> &Path {
             .expect("copying failed. Try running `cargo clean`");
 
         // NOTE: .git can be both file and dir, depening on whether it was copied from a submodule
-        // or created by the patches code.
+        // or created by the es code.
         let src_git_path = src_path.join(".git");
         let _ = fs::remove_file(&src_git_path);
         let _ = fs::remove_dir_all(&src_git_path);
@@ -485,7 +485,12 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
     let has_git = src_path.join(".git").exists();
 
     lock_file.lock()?;
-
+    
+    // NOTE: init git in the copied files, so we can apply patches
+    if !has_git && cfg!(windows) {
+        run_command(git_command().arg("init").current_dir(src_path))?;
+    }
+    
     if config.features.allow_crl_extensions_bad_version {
         println!(
             "cargo:warning=applying the patch for disabling CRL version \
@@ -527,12 +532,23 @@ fn apply_patch(config: &Config, patch_name: &str) -> io::Result<()> {
     #[cfg(windows)]
     let cmd_path = config.manifest_dir.join("patches").join(patch_name);
 
-    let mut args = vec!["apply"];
-
+    #[cfg(unix)]
+    let cmd = Command::new("patch");
+    #[cfg(not(unix))]
+    let cmd = Command::new("git");
+    
+    let mut args = Vec::new();
+    #[cfg(not(unix))]
+    args.extend(["apply", "-v", "--whitespace=fix"])
+    
     // non-bazel versions of BoringSSL have no src/ dir
     if config.is_bazel {
+        #[cfg(unix)]
         args.push("-p3");
+        #[cfg(not(unix))]
+        args.push("-p2");
     } else {
+        #[cfg(unix)]
         args.push("-p1");
     }
 
