@@ -486,11 +486,6 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
 
     lock_file.lock()?;
 
-    // NOTE: init git in the copied files, so we can apply patches
-    if !has_git {
-        run_command(git_command().arg("init").current_dir(src_path))?;
-    }
-
     if config.features.allow_crl_extensions_bad_version {
         println!(
             "cargo:warning=applying the patch for disabling CRL version \
@@ -532,15 +527,17 @@ fn apply_patch(config: &Config, patch_name: &str) -> io::Result<()> {
     #[cfg(windows)]
     let cmd_path = config.manifest_dir.join("patches").join(patch_name);
 
-    let mut args = vec!["apply", "-v", "--whitespace=fix"];
+    let mut args = vec!["apply"];
 
     // non-bazel versions of BoringSSL have no src/ dir
     if config.is_bazel {
-        args.push("-p2");
+        args.push("-p3");
+    } else {
+        args.push("-p1");
     }
 
     run_command(
-        git_command()
+        Command::new("patch")
             .args(&args)
             .arg(cmd_path)
             .current_dir(src_path),
