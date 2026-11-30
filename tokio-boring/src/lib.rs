@@ -24,9 +24,11 @@ use std::io::{self, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 mod async_callbacks;
 mod bridge;
+pub mod client;
 
 use self::bridge::AsyncStreamBridge;
 
@@ -131,6 +133,10 @@ impl<S> SslStreamBuilder<S> {
 /// and both the server and the client are ready for receiving and sending
 /// data. Bytes read from a `SslStream` are decrypted from `S` and bytes written
 /// to a `SslStream` are encrypted when passing through to `S`.
+///
+/// Shutting down the writer sends the local TLS close notification and shuts
+/// down the underlying writer. Continue reading to receive any remaining
+/// application data and the peer's close notification.
 #[derive(Debug)]
 pub struct SslStream<S>(ssl::SslStream<AsyncStreamBridge<S>>);
 
@@ -155,6 +161,19 @@ impl<S> SslStream<S> {
     /// Returns a mutable reference to the underlying stream.
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.0.get_mut().stream
+    }
+
+    /// Returns when a read from the underlying stream first returned data, or
+    /// `None` if nothing has been read yet.
+    ///
+    /// For a server this is the first read of the peer's ClientHello, and for
+    /// a client the first read of the ServerHello. This is useful for measuring
+    /// handshake latency without counting time spent waiting for the peer. The
+    /// timestamp is taken when the read completes, so socket buffering and task
+    /// scheduling can put it some time after the bytes actually arrived.
+    #[must_use]
+    pub fn first_read_at(&self) -> Option<Instant> {
+        self.0.get_ref().first_read
     }
 
     fn run_in_context<F, R>(&mut self, ctx: &mut Context<'_>, f: F) -> R
@@ -238,15 +257,20 @@ where
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.run_in_context(ctx, |s| s.shutdown()) {
-            Ok(ShutdownResult::Sent | ShutdownResult::Received) => {}
-            Err(ref e) if e.code() == ErrorCode::ZERO_RETURN => {}
-            Err(ref e) if e.code() == ErrorCode::WANT_READ || e.code() == ErrorCode::WANT_WRITE => {
-                return Poll::Pending;
+        if !self.0.get_ref().tls_shutdown_complete {
+            match self.run_in_context(ctx, |s| s.shutdown()) {
+                Ok(ShutdownResult::Sent | ShutdownResult::Received) => {}
+                Err(ref e) if e.code() == ErrorCode::ZERO_RETURN => {}
+                Err(ref e)
+                    if e.code() == ErrorCode::WANT_READ || e.code() == ErrorCode::WANT_WRITE =>
+                {
+                    return Poll::Pending;
+                }
+                Err(e) => {
+                    return Poll::Ready(Err(e.into_io_error().unwrap_or_else(io::Error::other)));
+                }
             }
-            Err(e) => {
-                return Poll::Ready(Err(e.into_io_error().unwrap_or_else(io::Error::other)));
-            }
+            self.0.get_mut().tls_shutdown_complete = true;
         }
 
         Pin::new(&mut self.0.get_mut().stream).poll_shutdown(ctx)

@@ -93,6 +93,8 @@ use crate::ssl::error::InnerError;
 use crate::stack::{Stack, StackRef, Stackable};
 use crate::symm::CipherCtxRef;
 use crate::try_int;
+#[cfg(feature = "credential")]
+use crate::util::ForeignTypeRefExt;
 use crate::x509::store::{X509Store, X509StoreBuilder, X509StoreBuilderRef, X509StoreRef};
 use crate::x509::verify::X509VerifyParamRef;
 use crate::x509::{
@@ -1538,17 +1540,15 @@ impl SslContextBuilder {
         unsafe { cvt(ffi::SSL_CTX_use_PrivateKey(self.as_ptr(), key.as_ptr())) }
     }
 
-    /// Sets the list of supported ciphers for protocols before TLSv1.3, ignoring meaningless entries.
+    /// Configures the cipher suites used by TLS 1.2 and earlier.
     ///
-    /// See [`SslContextBuilder::set_strict_cipher_list()`].
+    /// Unrecognized entries are ignored, but an empty resulting list is an error.
+    /// Prefer [`Self::set_strict_cipher_list`] to catch unrecognized entries.
+    /// This method does not affect TLS 1.3 cipher suites.
     ///
-    /// The `set_ciphersuites` method controls the cipher suites for TLSv1.3 in OpenSSL.
-    /// BoringSSL doesn't implement `set_ciphersuites`.
-    /// See [ssl.h](https://github.com/google/boringssl/blob/master/include/openssl/ssl.h#L1542-L1544).
+    /// See BoringSSL's [cipher suite configuration] for the list syntax.
     ///
-    /// See [`ciphers`] for details on the format.
-    ///
-    /// [`ciphers`]: https://www.openssl.org/docs/manmaster/apps/ciphers.html
+    /// [cipher suite configuration]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Cipher-suite-configuration
     #[corresponds(SSL_CTX_set_cipher_list)]
     pub fn set_cipher_list(&mut self, cipher_list: &str) -> Result<(), ErrorStack> {
         let cipher_list = CString::new(cipher_list).map_err(ErrorStack::internal_error)?;
@@ -1560,16 +1560,14 @@ impl SslContextBuilder {
         }
     }
 
-    /// Sets the list of supported ciphers for protocols before TLSv1.3 but do not
-    /// tolerate anything meaningless in the cipher list.
+    /// Configures the cipher suites used by TLS 1.2 and earlier.
     ///
-    /// The `set_ciphersuites` method controls the cipher suites for TLSv1.3 in OpenSSL.
-    /// BoringSSL doesn't implement `set_ciphersuites`.
-    /// See <https://github.com/google/boringssl/blob/main/include/openssl/ssl.h#L1685>
+    /// Unlike [`Self::set_cipher_list`], this returns an error for unrecognized
+    /// entries. This method does not affect TLS 1.3 cipher suites.
     ///
-    /// See [`ciphers`] for details on the format.
+    /// See BoringSSL's [cipher suite configuration] for the list syntax.
     ///
-    /// [`ciphers`]: <https://docs.openssl.org/master/man1/openssl-ciphers/>.
+    /// [cipher suite configuration]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Cipher-suite-configuration
     #[corresponds(SSL_CTX_set_strict_cipher_list)]
     pub fn set_strict_cipher_list(&mut self, cipher_list: &str) -> Result<(), ErrorStack> {
         let cipher_list = CString::new(cipher_list).map_err(ErrorStack::internal_error)?;
@@ -1831,15 +1829,32 @@ impl SslContextBuilder {
     where
         M: PrivateKeyMethod,
     {
+        struct ContextPrivateKeyMethodSource;
+
+        impl callbacks::PrivateKeyMethodSource for ContextPrivateKeyMethodSource {
+            type Owner = SslContext;
+
+            fn get_owner(ssl: &SslRef) -> Option<Self::Owner> {
+                Some(ssl.ssl_context().to_owned())
+            }
+
+            fn get_callback<M>(owner: &Self::Owner) -> Option<&M>
+            where
+                M: PrivateKeyMethod,
+            {
+                owner.ex_data(SslContext::cached_ex_index::<M>())
+            }
+        }
+
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<M>(), method);
 
             ffi::SSL_CTX_set_private_key_method(
                 self.as_ptr(),
                 &ffi::SSL_PRIVATE_KEY_METHOD {
-                    sign: Some(callbacks::raw_sign::<M>),
-                    decrypt: Some(callbacks::raw_decrypt::<M>),
-                    complete: Some(callbacks::raw_complete::<M>),
+                    sign: Some(callbacks::raw_sign::<M, ContextPrivateKeyMethodSource>),
+                    decrypt: Some(callbacks::raw_decrypt::<M, ContextPrivateKeyMethodSource>),
+                    complete: Some(callbacks::raw_complete::<M, ContextPrivateKeyMethodSource>),
                 },
             );
         }
@@ -2900,8 +2915,13 @@ impl Ssl {
         }
     }
 
+    /// Returns the process-wide extra data index associated with `T`.
+    ///
+    /// The index is allocated lazily on first use and reused by subsequent calls for the same
+    /// type. Callers must coordinate all uses of a given `T`, since they share one slot on every
+    /// [`Ssl`].
     // FIXME should return a result?
-    fn cached_ex_index<T>() -> Index<Ssl, T>
+    pub fn cached_ex_index<T>() -> Index<Ssl, T>
     where
         T: 'static + Sync + Send,
     {
@@ -4045,6 +4065,22 @@ impl SslRef {
     #[corresponds(SSL_set_compliance_policy)]
     pub fn set_compliance_policy(&mut self, policy: CompliancePolicy) -> Result<(), ErrorStack> {
         unsafe { cvt_0i(ffi::SSL_set_compliance_policy(self.as_ptr(), policy.0)).map(|_| ()) }
+    }
+
+    /// Returns the credential selected for the current handshake.
+    ///
+    /// Returns `None` if there is no current handshake, credential selection has not completed, or
+    /// the handshake has completed and BoringSSL has released the handshake state.
+    ///
+    /// When using legacy context certificate APIs, this may return an internal BoringSSL credential
+    /// which has no application ex-data installed.
+    #[corresponds(SSL_get0_selected_credential)]
+    #[cfg(feature = "credential")]
+    #[must_use]
+    pub fn selected_credential(&self) -> Option<&SslCredentialRef> {
+        unsafe {
+            SslCredentialRef::from_const_ptr_opt(ffi::SSL_get0_selected_credential(self.as_ptr()))
+        }
     }
 
     /// Adds a credential.
