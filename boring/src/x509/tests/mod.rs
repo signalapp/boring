@@ -6,17 +6,28 @@ use crate::hash::MessageDigest;
 use crate::nid::Nid;
 use crate::pkey::{PKey, Private};
 use crate::rsa::Rsa;
-use crate::stack::{Stack, Stackable};
-use crate::x509::crl::{X509CRLBuilder, X509Revoked, X509CRL};
+use crate::ssl::test::cert_fixture;
+use crate::stack::Stack;
 use crate::x509::extension::{
     AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
     SubjectKeyIdentifier,
 };
 use crate::x509::store::X509StoreBuilder;
-use crate::x509::verify::{X509CheckFlags, X509VerifyFlags};
-use crate::x509::{X509Extension, X509Name, X509Req, X509StoreContext, X509VerifyError, X509};
-const TEST_CERT_DIGEST: &str = "585e3a58acfd3b4e5e2825659407244ddd93539c";
+use crate::x509::verify::X509CheckFlags;
+use crate::x509::{X509Extension, X509Name, X509Req, X509StoreContext, X509};
 
+const TEST_CERT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/ssl/test/cert.pem"
+));
+const TEST_CERT_DIGEST: &str = cert_fixture::CERT_SHA1;
+
+fn fixture_verify_time() -> ffi::time_t {
+    cert_fixture::VERIFY_TIME
+}
+
+mod crl;
+mod path_len;
 mod trusted_first;
 
 fn pkey() -> PKey<Private> {
@@ -34,19 +45,9 @@ fn cert_with_dns_name(dns_name: &str) -> X509 {
     builder.build()
 }
 
-fn stack_of<T>(item: T) -> Stack<T>
-where
-    T: Stackable,
-{
-    let mut stack = Stack::new().expect("unable to initialize stack");
-    stack.push(item).expect("failed to add to stack");
-    stack
-}
-
 #[test]
 fn test_cert_loading() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let fingerprint = cert.digest(MessageDigest::sha1()).unwrap();
 
     let hash_vec = Vec::from_hex(TEST_CERT_DIGEST).unwrap();
@@ -56,33 +57,33 @@ fn test_cert_loading() {
 
 #[test]
 fn test_debug() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let debugged = format!("{cert:#?}");
 
-    assert!(debugged.contains(r#"serial_number: "8771f7bdee982fa5""#));
+    assert!(debugged.contains(&format!(
+        r#"serial_number: "{}""#,
+        cert_fixture::CERT_SERIAL
+    )));
     assert!(debugged.contains(r#"signature_algorithm: sha256WithRSAEncryption"#));
     assert!(debugged.contains(r#"countryName = "AU""#));
     assert!(debugged.contains(r#"stateOrProvinceName = "Some-State""#));
-    assert!(debugged.contains(r#"not_before: Aug 12 21:37:58 2026 GMT"#));
-    assert!(debugged.contains(r#"not_after: Aug  9 21:37:58 2036 GMT"#));
+    assert!(debugged.contains(&format!("not_before: {}", cert_fixture::CERT_NOT_BEFORE)));
+    assert!(debugged.contains(&format!("not_after: {}", cert_fixture::CERT_NOT_AFTER)));
 }
 
 #[test]
 fn test_cert_issue_validity() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let not_before = cert.not_before().to_string();
     let not_after = cert.not_after().to_string();
 
-    assert_eq!(not_before, "Aug 12 21:37:58 2026 GMT");
-    assert_eq!(not_after, "Aug  9 21:37:58 2036 GMT");
+    assert_eq!(not_before, cert_fixture::CERT_NOT_BEFORE);
+    assert_eq!(not_after, cert_fixture::CERT_NOT_AFTER);
 }
 
 #[test]
 fn test_save_der() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
 
     let der = cert.to_der().unwrap();
     assert!(!der.is_empty());
@@ -90,8 +91,7 @@ fn test_save_der() {
 
 #[test]
 fn test_subject_read_cn() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let subject = cert.subject_name();
     let cn = subject.entries_by_nid(Nid::COMMONNAME).next().unwrap();
     assert_eq!(cn.data().as_slice(), b"foobar.com");
@@ -249,6 +249,10 @@ fn test_subject_key_id() {
             5
         ]
     );
+    assert_eq!(
+        crate::sha::sha1(cert.public_key_bitstring().as_slice()),
+        ski.as_slice()
+    );
 
     let aki = cert.authority_key_id();
     assert!(aki.is_none());
@@ -256,8 +260,7 @@ fn test_subject_key_id() {
 
 #[test]
 fn test_x509_name_print_ex() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
 
     let name_no_flags = cert
         .subject_name()
@@ -352,48 +355,6 @@ fn x509_builder() {
         .unwrap();
     assert_eq!(cn.data().as_slice(), b"foobar.com");
     assert_eq!(serial, x509.serial_number().to_bn().unwrap());
-}
-
-#[test]
-fn x509_crl_builder() {
-    let mut builder = X509CRLBuilder::new().unwrap();
-
-    let mut name = X509Name::builder().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "foobar.com")
-        .unwrap();
-    let name = name.build();
-    builder.set_issuer_name(&name).unwrap();
-
-    let mut serial = BigNum::new().unwrap();
-    serial.rand(128, MsbOption::MAYBE_ZERO, false).unwrap();
-    let serial_asn = serial.to_asn1_integer().unwrap();
-    let revoked =
-        X509Revoked::from_parts(&serial_asn, &Asn1Time::days_from_now(0).unwrap()).unwrap();
-    builder.add_revoked(revoked).unwrap();
-
-    builder
-        .set_last_update(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_next_update(&Asn1Time::days_from_now(30).unwrap())
-        .unwrap();
-
-    let pkey = pkey();
-    builder.sign(&pkey, MessageDigest::sha256()).unwrap();
-
-    let crl = builder.build();
-
-    let cn = crl.issuer().entries_by_nid(Nid::COMMONNAME).next().unwrap();
-    assert_eq!(cn.data().as_slice(), b"foobar.com");
-    let revoked_sn = crl
-        .revoked()
-        .unwrap()
-        .iter()
-        .next()
-        .unwrap()
-        .serial_number();
-    assert_eq!(serial, revoked_sn.to_bn().unwrap());
-    assert!(crl.verify(&pkey).unwrap());
 }
 
 #[test]
@@ -494,18 +455,17 @@ fn test_stack_from_pem() {
     assert_eq!(certs.len(), 2);
     assert_eq!(
         hex::encode(certs[0].digest(MessageDigest::sha1()).unwrap()),
-        "585e3a58acfd3b4e5e2825659407244ddd93539c"
+        cert_fixture::CERT_SHA1
     );
     assert_eq!(
         hex::encode(certs[1].digest(MessageDigest::sha1()).unwrap()),
-        "1b1ad6250902865aea72bc1e843d45b769e6c553"
+        cert_fixture::ROOT_CA_SHA1
     );
 }
 
 #[test]
 fn issued() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let ca = include_bytes!("../../../test/root-ca.pem");
     let ca = X509::from_pem(ca).unwrap();
 
@@ -515,18 +475,11 @@ fn issued() {
 
 #[test]
 fn signature() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let signature = cert.signature();
     assert_eq!(
         hex::encode(signature.as_slice()),
-        "73a2bbd9e91b011f11d18a75e247b09b3288dcc837900ee38ce36f4b8fcef2dbc201db032f5d0206e990f64\
-          e22a5445d559d91dc52797a6a9115cb2325eb79ca4a2c036ac8bb4aae54b2f0c285efc80d404b1c703e\
-          bca56ce85e3a64173853b45d243cb023e8b4fe2ae02ebf59f415938295ce41970a583f147a2f83592cd\
-          0ae639c2da9cd4f04a521b1eada862a2142774aedcc9bb7f4e5019443ba01b50174abc2373566a6e91aa\
-          8ba1e4ddffbec5d308575fa9bd160555965a718dee775568dde57808f0b45794562ab9095fe6242af85f\
-          4c2da698c8b219a3f2054b1c505a526f176ebcee4b16f0ad76b341ba0ddaad7bea1ac97076ed37041fa\
-          45d58b0c"
+        cert_fixture::CERT_SIGNATURE
     );
     let algorithm = cert.signature_algorithm();
     assert_eq!(algorithm.object().nid(), Nid::SHA256WITHRSAENCRYPTION);
@@ -536,23 +489,28 @@ fn signature() {
 #[test]
 #[allow(clippy::redundant_clone)]
 fn clone_x509() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     drop(cert.clone());
 }
 
 #[test]
 fn test_verify_cert() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let ca = include_bytes!("../../../test/root-ca.pem");
     let ca = X509::from_pem(ca).unwrap();
     let chain = Stack::new().unwrap();
 
     let mut store_bldr = X509StoreBuilder::new().unwrap();
     store_bldr.add_cert(&ca).unwrap();
+    store_bldr
+        .verify_param_mut()
+        .set_time(fixture_verify_time());
     let store = store_bldr.build();
-    let empty_store = X509StoreBuilder::new().unwrap().build();
+    let empty_store = {
+        let mut builder = X509StoreBuilder::new().unwrap();
+        builder.verify_param_mut().set_time(fixture_verify_time());
+        builder.build()
+    };
 
     let mut context = X509StoreContext::new().unwrap();
     assert!(context
@@ -576,242 +534,36 @@ fn test_verify_cert() {
 
 #[test]
 fn test_verify_fails() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let ca = include_bytes!("../../../test/alt_name_cert.pem");
     let ca = X509::from_pem(ca).unwrap();
     let chain = Stack::new().unwrap();
 
     let mut store_bldr = X509StoreBuilder::new().unwrap();
     store_bldr.add_cert(&ca).unwrap();
+    store_bldr
+        .verify_param_mut()
+        .set_time(fixture_verify_time());
     let store = store_bldr.build();
 
     let mut context = X509StoreContext::new().unwrap();
     assert!(!context
-        .init(&store, &cert, &chain, |c| c.verify_cert())
-        .unwrap());
-}
-
-#[test]
-fn test_verify_revoked() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
-    let ca = include_bytes!("../../../test/root-ca.pem");
-    let ca = X509::from_pem(ca).unwrap();
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let chain = Stack::new().unwrap();
-
-    let mut store_bldr = X509StoreBuilder::new().unwrap();
-    store_bldr.add_cert(&ca).unwrap();
-    store_bldr.add_crl(crl).unwrap();
-    store_bldr
-        .param_mut()
-        .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL);
-    let store = store_bldr.build();
-
-    let mut context = X509StoreContext::new().unwrap();
-    assert!(!context
-        .init(&store, &cert, &chain, |c| c.verify_cert())
-        .unwrap());
-}
-
-#[test]
-fn test_crl_signature() {
-    let ca = include_bytes!("../../../test/root-ca.pem");
-    let ca = X509::from_pem(ca).unwrap();
-
-    let crl = include_bytes!("../../../test/bad_sig.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    assert!(!crl.verify(&ca.public_key().unwrap()).unwrap());
-
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    assert!(crl.verify(&ca.public_key().unwrap()).unwrap());
-}
-
-#[test]
-fn test_untrusted_valid_crl() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
-    let ca = include_bytes!("../../../test/root-ca.pem");
-    let ca = X509::from_pem(ca).unwrap();
-    let chain = Stack::new().unwrap();
-
-    let mut store_bldr = X509StoreBuilder::new().unwrap();
-    store_bldr.add_cert(&ca).unwrap();
-    store_bldr
-        .param_mut()
-        .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL);
-    store_bldr.param_mut().set_time(1798761600); // 2027-01-01, everything is valid
-    let store = store_bldr.build();
-
-    // cert is not revoked
-    let crl = include_bytes!("../../../test/empty_crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let mut context = X509StoreContext::new().unwrap();
-    assert!(context
-        .init(&store, &cert, &chain, |c| c
-            .verify_cert_with_crls(stack_of(crl)))
-        .unwrap());
-
-    // cert is revoked
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let mut context = X509StoreContext::new().unwrap();
-    context
-        .init(&store, &cert, &chain, |c| {
-            assert!(!c.verify_cert_with_crls(stack_of(crl)).unwrap());
-            assert_eq!(c.verify_result(), Err(X509VerifyError::CERT_REVOKED));
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn test_untrusted_invalid_crl() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
-    let ca = include_bytes!("../../../test/root-ca.pem");
-    let ca = X509::from_pem(ca).unwrap();
-    let chain = Stack::new().unwrap();
-
-    let mut store_bldr = X509StoreBuilder::new().unwrap();
-    store_bldr.add_cert(&ca).unwrap();
-    store_bldr
-        .param_mut()
-        .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL);
-    store_bldr.param_mut().set_time(1798761600); // 2027-01-01, everything is valid
-    let store = store_bldr.build();
-
-    // this CRL was issued by a different CA (not in the trusted store)
-    let crl = include_bytes!("../../../test/invalid_crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let mut context = X509StoreContext::new().unwrap();
-    context
-        .init(&store, &cert, &chain, |c| {
-            assert!(!c.verify_cert_with_crls(stack_of(crl)).unwrap());
-            assert_eq!(c.verify_result(), Err(X509VerifyError::UNABLE_TO_GET_CRL));
-            Ok(())
-        })
-        .unwrap();
-
-    // this CRL has an invalid signature
-    let crl = include_bytes!("../../../test/bad_sig.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let mut context = X509StoreContext::new().unwrap();
-    context
-        .init(&store, &cert, &chain, |c| {
-            assert!(!c.verify_cert_with_crls(stack_of(crl)).unwrap());
-            assert_eq!(
-                c.verify_result(),
-                Err(X509VerifyError::CRL_SIGNATURE_FAILURE)
-            );
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn test_revoked_serial_numbers() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
-    let cert_sn = cert.serial_number().to_bn().unwrap();
-
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-
-    assert_eq!(
-        crl.revoked()
-            .unwrap()
-            .iter()
-            .filter(|revoked| revoked.serial_number().to_bn().unwrap() == cert_sn)
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn test_serialize_crl() {
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let digest = hex::encode(crl.digest(MessageDigest::sha1()).unwrap());
-
-    let serialized = crl.to_pem().unwrap();
-    let crl_deserialized = X509CRL::from_pem(&serialized).unwrap();
-    let new_digest = crl_deserialized.digest(MessageDigest::sha1()).unwrap();
-    assert_eq!(digest, hex::encode(new_digest));
-}
-
-#[test]
-fn test_crl_extensions() {
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let extensions = crl.extensions();
-    assert_eq!(
-        extensions
-            .unwrap()
-            .iter()
-            .filter(|ext| ext.object().nid() == Nid::AUTHORITY_KEY_IDENTIFIER)
-            .count(),
-        1
-    );
-    assert_eq!(
-        extensions
-            .unwrap()
-            .iter()
-            .filter(|ext| ext.object().nid() == Nid::CRL_NUMBER)
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn test_debug_crl() {
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let debugged = format!("{:#?}", crl);
-    assert!(debugged.contains(r#"countryName = "AU""#));
-    assert!(debugged.contains(r#"stateOrProvinceName = "Some-State""#));
-    assert!(debugged.contains(r#"organizationName = "Internet Widgits Pty Ltd""#));
-    assert!(debugged.contains(r#"last_update: Oct 15 00:00:00 2026 GMT"#));
-    assert!(debugged.contains(r#"next_update: Oct 12 00:00:00 2036 GMT"#));
-    assert!(debugged.contains(r#"revocation_date: Oct 15 00:00:00 2026 GMT"#));
-    assert!(debugged.contains(r#"serial_number: "8771f7bdee982fa5""#));
-    assert!(debugged.contains(r#"object_nid: X509v3 Authority Key Identifier"#));
-    assert!(debugged.contains(r#"object_nid: X509v3 CRL Number"#));
-}
-
-#[test]
-fn test_custom_time_valid() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
-    let ca = include_bytes!("../../../test/root-ca.pem");
-    let ca = X509::from_pem(ca).unwrap();
-    let chain = Stack::new().unwrap();
-
-    let mut store_bldr = X509StoreBuilder::new().unwrap();
-    store_bldr.add_cert(&ca).unwrap();
-    store_bldr.param_mut().set_time(1798761600); // 2027-01-01, everything is valid
-    let store = store_bldr.build();
-
-    let mut context = X509StoreContext::new().unwrap();
-    assert!(context
         .init(&store, &cert, &chain, |c| c.verify_cert())
         .unwrap());
 }
 
 #[test]
 fn test_custom_time_expired() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let ca = include_bytes!("../../../test/root-ca.pem");
     let ca = X509::from_pem(ca).unwrap();
     let chain = Stack::new().unwrap();
 
     let mut store_bldr = X509StoreBuilder::new().unwrap();
     store_bldr.add_cert(&ca).unwrap();
-    store_bldr.param_mut().set_time(2114380800); // 2037-01-01, after the root and leaf expiration
+    store_bldr
+        .param_mut()
+        .set_time(fixture_verify_time() + 10 * 365 * 24 * 60 * 60); // about 10 years later
     let store = store_bldr.build();
 
     let mut context = X509StoreContext::new().unwrap();
@@ -822,15 +574,16 @@ fn test_custom_time_expired() {
 
 #[test]
 fn test_custom_time_too_soon() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
     let ca = include_bytes!("../../../test/root-ca.pem");
     let ca = X509::from_pem(ca).unwrap();
     let chain = Stack::new().unwrap();
 
     let mut store_bldr = X509StoreBuilder::new().unwrap();
     store_bldr.add_cert(&ca).unwrap();
-    store_bldr.param_mut().set_time(1262304000); // 2010-01-01, before the root and leaf issuance
+    store_bldr
+        .param_mut()
+        .set_time(fixture_verify_time() - 10 * 365 * 24 * 60 * 60); // about 10 years earlier
     let store = store_bldr.build();
 
     let mut context = X509StoreContext::new().unwrap();
@@ -840,37 +593,8 @@ fn test_custom_time_too_soon() {
 }
 
 #[test]
-fn test_custom_time_crl() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
-    let ca = include_bytes!("../../../test/root-ca.pem");
-    let ca = X509::from_pem(ca).unwrap();
-    let crl = include_bytes!("../../../test/crl.pem");
-    let crl = X509CRL::from_pem(crl).unwrap();
-    let chain = Stack::new().unwrap();
-
-    let mut store_bldr = X509StoreBuilder::new().unwrap();
-    store_bldr.add_cert(&ca).unwrap();
-    store_bldr
-        .param_mut()
-        .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL);
-    store_bldr.param_mut().set_time(1788220800); // 2026-09-01, certs are valid but the CRL is not yet issued
-    let store = store_bldr.build();
-
-    let mut context = X509StoreContext::new().unwrap();
-    context
-        .init(&store, &cert, &chain, |c| {
-            assert!(!c.verify_cert_with_crls(stack_of(crl)).unwrap());
-            assert_eq!(c.verify_result(), Err(X509VerifyError::CRL_NOT_YET_VALID));
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
 fn test_save_subject_der() {
-    let cert = include_bytes!("../../../test/cert.pem");
-    let cert = X509::from_pem(cert).unwrap();
+    let cert = X509::from_pem(TEST_CERT).unwrap();
 
     let der = cert.subject_name().to_der().unwrap();
     println!("der: {der:?}");
@@ -879,7 +603,7 @@ fn test_save_subject_der() {
 
 #[test]
 fn test_load_subject_der() {
-    // The subject from ../../../test/cert.pem
+    // The subject from ../../ssl/test/cert.pem
     const SUBJECT_DER: &[u8] = &[
         48, 90, 49, 11, 48, 9, 6, 3, 85, 4, 6, 19, 2, 65, 85, 49, 19, 48, 17, 6, 3, 85, 4, 8, 12,
         10, 83, 111, 109, 101, 45, 83, 116, 97, 116, 101, 49, 33, 48, 31, 6, 3, 85, 4, 10, 12, 24,

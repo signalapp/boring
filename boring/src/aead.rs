@@ -107,6 +107,20 @@ impl Algorithm {
         unsafe { Self(ffi::EVP_aead_aes_256_gcm()) }
     }
 
+    /// AES-128 in GCM-SIV mode as described in RFC 8452.
+    #[corresponds(EVP_aead_aes_128_gcm_siv)]
+    #[must_use]
+    pub fn aes_128_gcm_siv() -> Self {
+        unsafe { Self(ffi::EVP_aead_aes_128_gcm_siv()) }
+    }
+
+    /// AES-256 in GCM-SIV mode as described in RFC 8452.
+    #[corresponds(EVP_aead_aes_256_gcm_siv)]
+    #[must_use]
+    pub fn aes_256_gcm_siv() -> Self {
+        unsafe { Self(ffi::EVP_aead_aes_256_gcm_siv()) }
+    }
+
     /// ChaCha20-Poly1305 as described in RFC 8439.
     #[corresponds(EVP_aead_chacha20_poly1305)]
     #[must_use]
@@ -555,6 +569,7 @@ impl AeadCtxRef {
 #[cfg(test)]
 mod tests {
     use super::{AeadCtx, Algorithm};
+    use hex::FromHex as _;
 
     #[test]
     fn in_out() {
@@ -572,6 +587,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(b"ABCDE", buffer.as_slice());
+    }
+
+    fn test_aes_gcm_siv(
+        algorithm: Algorithm,
+        key: &str,
+        plaintext: &str,
+        associated_data: &str,
+        expected: &str,
+    ) {
+        let key = Vec::from_hex(key).unwrap();
+        let nonce = Vec::from_hex("030000000000000000000000").unwrap();
+        let mut plaintext = Vec::from_hex(plaintext).unwrap();
+        let original_plaintext = plaintext.clone();
+        let associated_data = Vec::from_hex(associated_data).unwrap();
+        let expected = Vec::from_hex(expected).unwrap();
+        let (expected_ciphertext, expected_tag) = expected.split_at(plaintext.len());
+        let mut ctx = AeadCtx::new_default_tag(&algorithm, &key).unwrap();
+
+        let mut tag = [0u8; 16];
+        let tag = ctx
+            .seal_in_place_mut(&nonce, &mut plaintext, &mut tag, &associated_data)
+            .unwrap();
+
+        assert_eq!(plaintext, expected_ciphertext);
+        assert_eq!(tag, expected_tag);
+
+        ctx.open_in_place_mut(&nonce, &mut plaintext, tag, &associated_data)
+            .unwrap();
+
+        assert_eq!(plaintext, original_plaintext);
+    }
+
+    #[test]
+    fn aes_gcm_siv_in_out() {
+        // RFC 8452, Appendix C.
+        test_aes_gcm_siv(
+            Algorithm::aes_128_gcm_siv(),
+            "01000000000000000000000000000000",
+            "0200000000000000",
+            "01",
+            "1e6daba35669f4273b0a1a2560969cdf790d99759abd1508",
+        );
+        test_aes_gcm_siv(
+            Algorithm::aes_256_gcm_siv(),
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "0200000000000000",
+            "01",
+            "1de22967237a813291213f267e3b452f02d01ae33e4ec854",
+        );
+    }
+
+    #[test]
+    fn aes_gcm_siv_known_answer() {
+        // RFC 8452, Appendix C.
+        test_aes_gcm_siv(
+            Algorithm::aes_128_gcm_siv(),
+            "01000000000000000000000000000000",
+            "",
+            "",
+            "dc20e2d83f25705bb49e439eca56de25",
+        );
+        test_aes_gcm_siv(
+            Algorithm::aes_256_gcm_siv(),
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "",
+            "",
+            "07f5f4169bbf55a8400cd47ea6fd400f",
+        );
     }
 
     #[test]

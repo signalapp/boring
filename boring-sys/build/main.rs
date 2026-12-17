@@ -43,94 +43,42 @@ fn cmake_params_android(config: &Config) -> &'static [(&'static str, &'static st
     &[]
 }
 
-const CMAKE_PARAMS_APPLE: &[(&str, &[(&str, &str)])] = &[
-    // iOS
-    (
-        "aarch64-apple-ios",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "arm64"),
-            ("CMAKE_OSX_SYSROOT", "iphoneos"),
-            ("CMAKE_MACOSX_BUNDLE", "OFF"),
-        ],
-    ),
-    (
-        "aarch64-apple-ios-sim",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "arm64"),
-            ("CMAKE_OSX_SYSROOT", "iphonesimulator"),
-            ("CMAKE_MACOSX_BUNDLE", "OFF"),
-        ],
-    ),
-    (
-        "x86_64-apple-ios",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "x86_64"),
-            ("CMAKE_OSX_SYSROOT", "iphonesimulator"),
-            ("CMAKE_MACOSX_BUNDLE", "OFF"),
-        ],
-    ),
-    // tvOS
-    (
-        "aarch64-apple-tvos",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "arm64"),
-            ("CMAKE_OSX_SYSROOT", "appletvos"),
-            ("CMAKE_MACOSX_BUNDLE", "OFF"),
-        ],
-    ),
-    (
-        "aarch64-apple-tvos-sim",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "arm64"),
-            ("CMAKE_OSX_SYSROOT", "appletvsimulator"),
-            ("CMAKE_MACOSX_BUNDLE", "OFF"),
-        ],
-    ),
-    (
-        "x86_64-apple-tvos",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "x86_64"),
-            ("CMAKE_OSX_SYSROOT", "appletvsimulator"),
-            ("CMAKE_MACOSX_BUNDLE", "OFF"),
-        ],
-    ),
-    // macOS
-    (
-        "aarch64-apple-darwin",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "arm64"),
-            ("CMAKE_OSX_SYSROOT", "macosx"),
-        ],
-    ),
-    (
-        "x86_64-apple-darwin",
-        &[
-            ("CMAKE_OSX_ARCHITECTURES", "x86_64"),
-            ("CMAKE_OSX_SYSROOT", "macosx"),
-        ],
-    ),
-];
-
-fn cmake_params_apple(config: &Config) -> &'static [(&'static str, &'static str)] {
-    for (next_target, params) in CMAKE_PARAMS_APPLE {
-        if *next_target == config.target {
-            return params;
-        }
+fn cmake_params_apple(config: &Config) -> Vec<(&'static str, &'static str)> {
+    let mut params = vec![
+        ("CMAKE_OSX_ARCHITECTURES", get_apple_arch(config)),
+        ("CMAKE_OSX_SYSROOT", get_apple_sdk_name(config)),
+    ];
+    if config.target_os != "macos" {
+        params.push(("CMAKE_MACOSX_BUNDLE", "OFF"));
     }
-    &[]
+    params
+}
+
+fn get_apple_arch(config: &Config) -> &'static str {
+    // Rust reports `target_arch = "aarch64"` for arm64e targets, so use the
+    // architecture from the target triple to preserve arm64e for CMake.
+    match config.target.split('-').next().unwrap_or_default() {
+        "aarch64" => "arm64",
+        "arm64e" => "arm64e",
+        "x86_64" => "x86_64",
+        _ => panic!("unsupported Apple target architecture: {}", config.target),
+    }
 }
 
 fn get_apple_sdk_name(config: &Config) -> &'static str {
-    for (name, value) in cmake_params_apple(config) {
-        if *name == "CMAKE_OSX_SYSROOT" {
-            return value;
-        }
+    let apple_env = if config.target_env.is_empty() {
+        config.target_abi.as_str()
+    } else {
+        config.target_env.as_str()
+    };
+    match (&*config.target_os, get_apple_arch(config), apple_env) {
+        ("macos", _, "") => "macosx",
+        ("ios", _, "sim") => "iphonesimulator",
+        ("ios", "arm64" | "arm64e", "") => "iphoneos",
+        ("tvos", _, "sim") => "appletvsimulator",
+        ("tvos", "arm64" | "arm64e", "") => "appletvos",
+        _ => panic!("cannot determine Apple SDK for {}", config.target),
     }
-
-    panic!(
-        "cannot find SDK for {} in CMAKE_PARAMS_APPLE",
-        config.target
-    );
 }
 
 /// Returns an absolute path to the BoringSSL source.
@@ -173,7 +121,7 @@ fn get_boringssl_source_path(config: &Config) -> &Path {
             .expect("copying failed. Try running `cargo clean`");
 
         // NOTE: .git can be both file and dir, depening on whether it was copied from a submodule
-        // or created by the patches code.
+        // or created by the patch code.
         let src_git_path = src_path.join(".git");
         let _ = fs::remove_file(&src_git_path);
         let _ = fs::remove_dir_all(&src_git_path);
@@ -233,8 +181,9 @@ fn msvc_lib_subdir(config: &Config) -> Option<&'static str> {
 fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
     let src_path = get_boringssl_source_path(config);
     let mut boringssl_cmake = cmake::Config::new(src_path);
+    boringssl_cmake.define("BUILD_TESTING", "OFF");
 
-    if config.env.cmake_toolchain_file.is_some() {
+    if config.env.cmake_toolchain_file_is_set {
         return boringssl_cmake;
     }
 
@@ -243,14 +192,25 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
         // This is required now because newest BoringSSL requires CMake 3.22 which
         // uses the new logic with CMAKE_MSVC_RUNTIME_LIBRARY introduced in CMake 3.15.
         // https://github.com/rust-lang/cmake-rs/pull/30#issuecomment-2969758499
-        if config.target_features.iter().any(|f| f == "crt-static") {
-            boringssl_cmake.define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded");
+        let rt = if config.target_features.iter().any(|f| f == "crt-static") {
+            "MultiThreaded"
         } else {
-            boringssl_cmake.define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL");
-        }
+            "MultiThreadedDLL"
+        };
+        boringssl_cmake.define("CMAKE_MSVC_RUNTIME_LIBRARY", rt);
+    }
+
+    if let Some(sysroot) = &config.env.sysroot {
+        boringssl_cmake.define("CMAKE_SYSROOT", sysroot);
     }
 
     if config.host == config.target {
+        if let Some(toolchain) = &config.env.compiler_external_toolchain {
+            println!(
+                "cargo:warning={} is ignored because the build is not cross-compiling",
+                toolchain.name
+            );
+        }
         return boringssl_cmake;
     }
 
@@ -262,19 +222,24 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
             .define("CMAKE_ASM_COMPILER_TARGET", &config.target);
     }
 
-    if let Some(sysroot) = &config.env.sysroot {
-        boringssl_cmake.define("CMAKE_SYSROOT", sysroot);
+    if !config.features.fips {
+        if let Some(cc) = &config.env.cc {
+            boringssl_cmake.define("CMAKE_C_COMPILER", cc);
+        }
+        if let Some(cxx) = &config.env.cxx {
+            boringssl_cmake.define("CMAKE_CXX_COMPILER", cxx);
+        }
     }
 
     if let Some(toolchain) = &config.env.compiler_external_toolchain {
         boringssl_cmake
-            .define("CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN", toolchain)
-            .define("CMAKE_CXX_COMPILER_EXTERNAL_TOOLCHAIN", toolchain)
-            .define("CMAKE_ASM_COMPILER_EXTERNAL_TOOLCHAIN", toolchain);
+            .define("CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN", &toolchain.value)
+            .define("CMAKE_CXX_COMPILER_EXTERNAL_TOOLCHAIN", &toolchain.value)
+            .define("CMAKE_ASM_COMPILER_EXTERNAL_TOOLCHAIN", &toolchain.value);
     }
 
     // Add platform-specific parameters for cross-compilation.
-    match &*config.target_os {
+    let toolchain_file = match &*config.target_os {
         "android" => {
             // We need ANDROID_NDK_HOME to be set properly.
             let android_ndk_home = config
@@ -287,98 +252,66 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
                 boringssl_cmake.define(name, value);
             }
             let toolchain_file = android_ndk_home.join("build/cmake/android.toolchain.cmake");
-            let toolchain_file = toolchain_file.to_str().unwrap();
-            eprintln!("android toolchain={toolchain_file}");
-            boringssl_cmake.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
 
             // 21 is the minimum level tested. You can give higher value.
             boringssl_cmake.define("CMAKE_SYSTEM_VERSION", "21");
             boringssl_cmake.define("CMAKE_ANDROID_STL_TYPE", "c++_shared");
+            Some(toolchain_file)
         }
 
-        "macos" => {
+        os @ ("macos" | "ios" | "tvos") => {
             for (name, value) in cmake_params_apple(config) {
-                eprintln!("macos arch={} add {}={}", config.target_arch, name, value);
+                eprintln!("{os} arch={} add {}={}", config.target_arch, name, value);
                 boringssl_cmake.define(name, value);
             }
+            None
         }
 
-        "ios" => {
-            for (name, value) in cmake_params_apple(config) {
-                eprintln!("ios arch={} add {}={}", config.target_arch, name, value);
-                boringssl_cmake.define(name, value);
-            }
-
-            // Bitcode is always on.
-            let bitcode_cflag = "-fembed-bitcode";
-
-            // Hack for Xcode 10.1.
-            let target_cflag = if config.target_arch == "x86_64" {
-                "-target x86_64-apple-ios-simulator"
-            } else {
-                ""
-            };
-
-            let cflag = format!("{bitcode_cflag} {target_cflag}");
-            boringssl_cmake.define("CMAKE_ASM_FLAGS", &cflag);
-            boringssl_cmake.cflag(&cflag);
+        "windows" if config.target_arch == "x86" => {
+            // cmake-rs uses uppercase X86 for 32-bit Windows, but BoringSSL's
+            // NASM selection is case-sensitive. Defining the system name
+            // prevents cmake-rs from replacing this processor override.
+            boringssl_cmake.define("CMAKE_SYSTEM_NAME", "Windows");
+            boringssl_cmake.define("CMAKE_SYSTEM_PROCESSOR", "x86");
+            None
         }
 
-        "tvos" => {
-            // Unlike the `ios` arm above, no bitcode flag: bitcode was deprecated in
-            // Xcode 14 and the tvOS targets postdate it, so the SDK never wants it.
-            for (name, value) in cmake_params_apple(config) {
-                eprintln!("tvos arch={} add {}={}", config.target_arch, name, value);
-                boringssl_cmake.define(name, value);
-            }
-        }
-
-        "windows" if config.host.contains("windows") => {
-            // BoringSSL's CMakeLists.txt isn't set up for cross-compiling using Visual Studio.
-            // Disable assembly support so that it at least builds.
+        "windows" if config.target_arch == "aarch64" && config.target_env == "msvc" => {
+            // BoringSSL does not support Windows ARM64 assembly with MSVC.
             boringssl_cmake.define("OPENSSL_NO_ASM", "YES");
+            None
         }
 
         "linux" => match &*config.target_arch {
-            "x86" => {
-                boringssl_cmake.define(
-                    "CMAKE_TOOLCHAIN_FILE",
-                    // `src_path` can be a path relative to the manifest dir, but
-                    // cmake hates that.
-                    config
-                        .manifest_dir
-                        .join(src_path)
-                        .join("util/32-bit-toolchain.cmake")
-                        .as_os_str(),
-                );
-            }
-            "aarch64" => {
-                boringssl_cmake.define(
-                    "CMAKE_TOOLCHAIN_FILE",
-                    config
-                        .manifest_dir
-                        .join("cmake/aarch64-linux.cmake")
-                        .as_os_str(),
-                );
-            }
-            "arm" => {
-                boringssl_cmake.define(
-                    "CMAKE_TOOLCHAIN_FILE",
-                    config
-                        .manifest_dir
-                        .join("cmake/armv7-linux.cmake")
-                        .as_os_str(),
-                );
-            }
+            // `src_path` can be a path relative to the manifest dir, but
+            // cmake hates that.
+            "x86" => Some(
+                config
+                    .manifest_dir
+                    .join(src_path)
+                    .join("util/32-bit-toolchain.cmake"),
+            ),
+            "aarch64" => Some(config.manifest_dir.join("cmake/aarch64-linux.cmake")),
+            "arm" => Some(config.manifest_dir.join("cmake/armv7-linux.cmake")),
             _ => {
                 println!(
                     "cargo:warning=no toolchain file configured by boring-sys for {}",
                     config.target
                 );
+                None
             }
         },
 
-        _ => {}
+        _ => None,
+    };
+
+    if let Some(toolchain_file) = toolchain_file {
+        eprintln!(
+            "{} toolchain={}",
+            config.target_os,
+            toolchain_file.display()
+        );
+        boringssl_cmake.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
     }
 
     boringssl_cmake
@@ -462,9 +395,9 @@ fn get_extra_clang_args_for_bindgen(config: &Config) -> Vec<String> {
 }
 
 fn ensure_patches_applied(config: &Config) -> io::Result<()> {
-    if config.env.assume_patched || config.env.path.is_some() {
+    if config.env.assume_patched || config.env.path.is_some() || config.env.no_link {
         println!(
-            "cargo:warning=skipping git patches application, provided\
+            "cargo:warning=skipping patches application, provided\
             native BoringSSL is expected to have the patches included"
         );
         return Ok(());
@@ -481,15 +414,7 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
     }
 
     let mut lock_file = LockFile::open(&config.out_dir.join(".patch_lock"))?;
-    let src_path = get_boringssl_source_path(config);
-    let has_git = src_path.join(".git").exists();
-
     lock_file.lock()?;
-
-    // NOTE: init git in the copied files, so we can apply patches
-    if !has_git {
-        run_command(git_command().arg("init").current_dir(src_path))?;
-    }
 
     if config.features.allow_crl_extensions_bad_version {
         println!(
@@ -532,20 +457,34 @@ fn apply_patch(config: &Config, patch_name: &str) -> io::Result<()> {
     #[cfg(windows)]
     let cmd_path = config.manifest_dir.join("patches").join(patch_name);
 
-    let mut args = vec!["apply", "-v", "--whitespace=fix"];
+    match apply_patch_with_git(src_path, &cmd_path, config.is_bazel) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            apply_patch_with_patch(src_path, &cmd_path, config.is_bazel)
+        }
+        res => res,
+    }
+}
 
-    // non-bazel versions of BoringSSL have no src/ dir
-    if config.is_bazel {
-        args.push("-p2");
+fn apply_patch_with_git(src_path: &Path, patch_path: &Path, is_bazel: bool) -> io::Result<()> {
+    if !src_path.join(".git").exists() {
+        run_command(git_command().arg("init").current_dir(src_path))?;
     }
 
-    run_command(
-        git_command()
-            .args(&args)
-            .arg(cmd_path)
-            .current_dir(src_path),
-    )?;
+    let mut command = git_command();
+    command.args(["apply", "-v", "--whitespace=fix"]);
+    if is_bazel {
+        command.arg("-p2");
+    }
+    command.arg(patch_path).current_dir(src_path);
+    run_command(&mut command)?;
+    Ok(())
+}
 
+fn apply_patch_with_patch(src_path: &Path, patch_path: &Path, is_bazel: bool) -> io::Result<()> {
+    let mut command = Command::new("patch");
+    command.arg(if is_bazel { "-p2" } else { "-p1" });
+    command.arg("-i").arg(patch_path).current_dir(src_path);
+    run_command(&mut command)?;
     Ok(())
 }
 
@@ -715,7 +654,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     ensure_patches_applied(&config)?;
-    if !config.env.docs_rs {
+    if !config.env.docs_rs && !config.env.no_link {
         emit_link_directives(&config);
     }
     generate_bindings(&config).map_err(|e| format!("could not generate bindings: {e}"))?;
@@ -870,7 +809,9 @@ fn generate_bindings(config: &Config) -> Result<PathBuf, Box<dyn std::error::Err
         "rand.h",
         "rc4.h",
         "ripemd.h",
+        "sha.h",
         "siphash.h",
+        "slhdsa.h",
         "srtp.h",
         "trust_token.h",
     ];
@@ -885,6 +826,21 @@ fn generate_bindings(config: &Config) -> Result<PathBuf, Box<dyn std::error::Err
             }
             println!("cargo::warning={err}");
         }
+    }
+
+    if config.target_os == "windows" {
+        // BoringSSL only forward-declares `struct timeval` on Windows to avoid including the
+        // macro-heavy Windows headers in its public headers. Include its definition after the
+        // BoringSSL headers, and allowlist only that system type.
+        let header = if config.target_env == "gnu" {
+            // MinGW-w64 uses this shared definition from winsock.h, winsock2.h, and time.h.
+            "#include <_timeval.h>"
+        } else {
+            "#include <winsock2.h>"
+        };
+        builder = builder
+            .header_contents("boring_sys_windows.h", header)
+            .allowlist_type("^timeval$");
     }
 
     let bindings = builder.generate()?;

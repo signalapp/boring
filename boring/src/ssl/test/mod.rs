@@ -1,45 +1,96 @@
 use foreign_types::{ForeignType, ForeignTypeRef};
+use std::ffi::{c_int, c_void};
 use std::io;
 use std::io::prelude::*;
 use std::mem;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::asn1::Asn1StringRef;
+use crate::crypto_buffer::CryptoBuffer;
 use crate::error::ErrorStack;
 use crate::hash::MessageDigest;
-use crate::pkey::PKey;
+use crate::pkey::{Id, PKey};
 use crate::srtp::SrtpProfileId;
 use crate::ssl::test::server::Server;
 use crate::ssl::{
-    self, ExtensionType, ShutdownResult, ShutdownState, Ssl, SslAcceptor, SslAcceptorBuilder,
-    SslConnector, SslContext, SslFiletype, SslInfoCallbackMode, SslMethod, SslOptions,
-    SslSignatureAlgorithm, SslStream, SslVerifyMode,
+    self, ExtensionType, ShutdownResult, ShutdownState, SniError, Ssl, SslAcceptor,
+    SslAcceptorBuilder, SslAlert, SslCipher, SslCipherId, SslConnector, SslContentType, SslContext,
+    SslFiletype, SslInfoCallbackMode, SslMessage, SslMethod, SslOptions, SslRef,
+    SslSignatureAlgorithm, SslStream, SslVerifyMode, Tls13CipherList, WireSignatureAlgorithm,
 };
 use crate::ssl::{HandshakeError, SslVersion};
+use crate::stack::{Stack, StackRef};
 use crate::x509::store::X509StoreBuilder;
-use crate::x509::verify::X509CheckFlags;
+use crate::x509::verify::{X509CheckFlags, X509VerifyFlags};
 use crate::x509::{X509Name, X509};
 
 use super::CompliancePolicy;
 
+mod alpn;
 mod cert_compressor;
+pub(crate) mod cert_fixture;
 mod cert_verify;
+#[cfg(feature = "credential")]
+mod credential;
 mod custom_verify;
 mod ech;
+mod mock_clock;
 mod private_key_method;
+mod scts;
 mod server;
 mod session;
 mod session_resumption;
+mod trust_anchors;
 mod verify;
 
 static ROOT_CERT: &[u8] = include_bytes!("../../../test/root-ca.pem");
-static CERT: &[u8] = include_bytes!("../../../test/cert.pem");
+static CERT: &[u8] = include_bytes!("cert.pem");
 static KEY: &[u8] = include_bytes!("../../../test/key.pem");
-const TEST_CERT_DIGEST: &str = "585e3a58acfd3b4e5e2825659407244ddd93539c";
+const TEST_CERT_DIGEST: &str = cert_fixture::CERT_SHA1;
+
+fn fixture_verify_time() -> ffi::time_t {
+    cert_fixture::VERIFY_TIME
+}
+
+fn fixture_verify_store() -> X509StoreBuilder {
+    let mut store = X509StoreBuilder::new().unwrap();
+    store.add_cert(X509::from_pem(ROOT_CERT).unwrap()).unwrap();
+    store.verify_param_mut().set_time(fixture_verify_time());
+    store
+}
+
+#[test]
+fn set_context_verify_param() {
+    let mut context = SslContext::builder(SslMethod::tls()).unwrap();
+    context
+        .verify_param_mut()
+        .set_flags(X509VerifyFlags::CRL_CHECK);
+
+    assert!(context
+        .verify_param_mut()
+        .flags()
+        .contains(X509VerifyFlags::CRL_CHECK));
+}
+
+#[test]
+#[should_panic(expected = "This context is not configured for X.509 certificates")]
+fn context_verify_param_requires_x509() {
+    let method = unsafe { SslMethod::tls_with_buffer() };
+    let mut context = SslContext::builder(method).unwrap();
+    context.verify_param_mut();
+}
+
+#[test]
+#[should_panic(expected = "This context is not configured for X.509 certificates")]
+fn extra_chain_certs_requires_x509() {
+    let method = unsafe { SslMethod::tls_with_buffer() };
+    let context = SslContext::builder(method).unwrap().build();
+    let _ = context.extra_chain_certs();
+}
 
 fn malformed_certificate_der() -> Vec<u8> {
     const MALFORMED_TIME: &[u8] = b"250231000000Z";
@@ -155,7 +206,7 @@ fn test_connect_with_srtp_ctx() {
         let mut ctx = SslContext::builder(SslMethod::dtls()).unwrap();
         ctx.set_tlsext_use_srtp("SRTP_AES128_CM_SHA1_80:SRTP_AES128_CM_SHA1_32")
             .unwrap();
-        ctx.set_certificate_file(Path::new("test/cert.pem"), SslFiletype::PEM)
+        ctx.set_certificate_file(Path::new("src/ssl/test/cert.pem"), SslFiletype::PEM)
             .unwrap();
         ctx.set_private_key_file(Path::new("test/key.pem"), SslFiletype::PEM)
             .unwrap();
@@ -211,7 +262,7 @@ fn test_connect_with_srtp_ssl() {
     let guard = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
         let mut ctx = SslContext::builder(SslMethod::dtls()).unwrap();
-        ctx.set_certificate_file(Path::new("test/cert.pem"), SslFiletype::PEM)
+        ctx.set_certificate_file(Path::new("src/ssl/test/cert.pem"), SslFiletype::PEM)
             .unwrap();
         ctx.set_private_key_file(Path::new("test/key.pem"), SslFiletype::PEM)
             .unwrap();
@@ -278,7 +329,7 @@ fn test_dtls_1_3_version() {
     let guard = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
         let mut ctx = SslContext::builder(SslMethod::dtls()).unwrap();
-        ctx.set_certificate_file(Path::new("test/cert.pem"), SslFiletype::PEM)
+        ctx.set_certificate_file(Path::new("src/ssl/test/cert.pem"), SslFiletype::PEM)
             .unwrap();
         ctx.set_private_key_file(Path::new("test/key.pem"), SslFiletype::PEM)
             .unwrap();
@@ -316,68 +367,6 @@ fn test_dtls_1_3_version() {
     guard.join().unwrap();
 }
 
-/// Tests that when the `SslStream` is created as a server stream, the protocols
-/// are correctly advertised to the client.
-#[test]
-fn test_alpn_server_advertise_multiple() {
-    let mut server = Server::builder();
-    server.ctx().set_alpn_select_callback(|_, client| {
-        ssl::select_next_proto(b"\x08http/1.1\x08spdy/3.1", client).ok_or(ssl::AlpnError::NOACK)
-    });
-    let server = server.build();
-
-    let mut client = server.client();
-    client.ctx().set_alpn_protos(b"\x08spdy/3.1").unwrap();
-    let s = client.connect();
-    assert_eq!(s.ssl().selected_alpn_protocol(), Some(&b"spdy/3.1"[..]));
-}
-
-#[test]
-fn test_alpn_server_select_none_fatal() {
-    let mut server = Server::builder();
-    server.ctx().set_alpn_select_callback(|_, client| {
-        ssl::select_next_proto(b"\x08http/1.1\x08spdy/3.1", client)
-            .ok_or(ssl::AlpnError::ALERT_FATAL)
-    });
-    server.should_error();
-    let server = server.build();
-
-    let mut client = server.client();
-    client.ctx().set_alpn_protos(b"\x06http/2").unwrap();
-    client.connect_err();
-}
-
-#[test]
-fn test_alpn_server_select_none() {
-    let mut server = Server::builder();
-    server.ctx().set_alpn_select_callback(|_, client| {
-        ssl::select_next_proto(b"\x08http/1.1\x08spdy/3.1", client).ok_or(ssl::AlpnError::NOACK)
-    });
-    let server = server.build();
-
-    let mut client = server.client();
-    client.ctx().set_alpn_protos(b"\x06http/2").unwrap();
-    let s = client.connect();
-    assert_eq!(None, s.ssl().selected_alpn_protocol());
-}
-
-#[test]
-fn test_empty_alpn() {
-    assert_eq!(ssl::select_next_proto(b"", b""), None);
-    assert_eq!(ssl::select_next_proto(b"", b"\x08http/1.1"), None);
-    assert_eq!(ssl::select_next_proto(b"\x08http/1.1", b""), None);
-}
-
-#[test]
-fn test_alpn_server_unilateral() {
-    let server = Server::builder().build();
-
-    let mut client = server.client();
-    client.ctx().set_alpn_protos(b"\x06http/2").unwrap();
-    let s = client.connect();
-    assert_eq!(None, s.ssl().selected_alpn_protocol());
-}
-
 #[test]
 fn test_select_cert_ok() {
     let mut server = Server::builder();
@@ -388,6 +377,73 @@ fn test_select_cert_ok() {
 
     let client = server.client();
     client.connect();
+}
+
+#[test]
+fn test_select_cert_peer_verify_algorithms() {
+    let algorithms = Arc::new(std::sync::Mutex::new(None));
+    let mut server = Server::builder();
+    server.ctx().set_select_certificate_callback({
+        let algorithms = algorithms.clone();
+        move |client_hello| {
+            *algorithms.lock().unwrap() =
+                Some(client_hello.peer_verify_algorithms()?.unwrap().to_vec());
+            Ok(())
+        }
+    });
+    let server = server.build();
+
+    let mut client = server.client();
+    let expected = [
+        SslSignatureAlgorithm::RSA_PSS_RSAE_SHA384,
+        SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256,
+    ];
+    client.ctx().set_verify_algorithm_prefs(&expected).unwrap();
+    client.connect();
+
+    let algorithms = algorithms.lock().unwrap();
+    let algorithms = algorithms.as_deref().unwrap();
+    assert_eq!(algorithms, expected);
+    assert_eq!(expected, algorithms);
+    assert_eq!(SslSignatureAlgorithm::from(algorithms[0]), expected[0]);
+    assert_eq!(WireSignatureAlgorithm::from(expected[0]), algorithms[0]);
+    assert_eq!(algorithms[0].as_raw(), expected[0].as_raw());
+}
+
+#[test]
+fn test_cert_cb_peer_verify_algorithms() {
+    unsafe extern "C" fn capture_algorithms(ssl: *mut ffi::SSL, arg: *mut c_void) -> c_int {
+        // SAFETY: arg points to the Mutex owned by the Arc retained through the handshake.
+        let algorithms = unsafe { &*arg.cast::<Mutex<Option<Vec<SslSignatureAlgorithm>>>>() };
+        // SAFETY: BoringSSL provides a live SSL pointer for the duration of this callback.
+        let ssl = unsafe { SslRef::from_ptr(ssl) };
+        *algorithms.lock().unwrap() = ssl.peer_verify_algorithms().map(ToOwned::to_owned);
+        1
+    }
+
+    let algorithms: Arc<Mutex<Option<Vec<SslSignatureAlgorithm>>>> = Arc::new(Mutex::new(None));
+    let mut server = Server::builder();
+    server.ssl_cb({
+        let algorithms = algorithms.clone();
+        move |ssl| unsafe {
+            ffi::SSL_set_cert_cb(
+                ssl.as_ptr(),
+                Some(capture_algorithms),
+                Arc::as_ptr(&algorithms).cast_mut().cast(),
+            );
+        }
+    });
+    let server = server.build();
+
+    let mut client = server.client();
+    let expected = [
+        SslSignatureAlgorithm::RSA_PSS_RSAE_SHA384,
+        SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256,
+    ];
+    client.ctx().set_verify_algorithm_prefs(&expected).unwrap();
+    client.connect();
+
+    assert_eq!(algorithms.lock().unwrap().as_deref(), Some(&expected[..]));
 }
 
 #[test]
@@ -423,7 +479,7 @@ fn test_select_cert_last_setter_wins() {
 fn test_mutable_store() {
     #![allow(deprecated)]
 
-    let cert = include_bytes!("../../../test/cert.pem");
+    let cert = include_bytes!("cert.pem");
     let cert = X509::from_pem(cert).unwrap();
     let cert2 = include_bytes!("../../../test/root-ca.pem");
     let cert2 = X509::from_pem(cert2).unwrap();
@@ -463,6 +519,99 @@ fn shared_store_must_not_be_mutated() {
     let shared = X509StoreBuilder::new().unwrap().build();
     ctx.set_cert_store_ref(&shared);
     ctx.cert_store_mut();
+}
+
+#[test]
+fn shared_store_loading_returns_errors() {
+    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    let shared = X509StoreBuilder::new().unwrap().build();
+    ctx.set_cert_store_ref(&shared);
+
+    for error in [
+        ctx.set_default_verify_paths().unwrap_err(),
+        ctx.set_ca_file(Path::new("unused")).unwrap_err(),
+        ctx.load_verify_locations(Some(Path::new("unused")), None)
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("X509Store can't be mutated"));
+    }
+}
+
+#[test]
+fn x509_operations_return_errors_without_x509() {
+    let method = unsafe { SslMethod::tls_with_buffer() };
+    let mut ctx = SslContext::builder(method).unwrap();
+    let cert = X509::from_pem(CERT).unwrap();
+
+    let errors = [
+        ctx.set_verify_cert_store(X509StoreBuilder::new().unwrap().build())
+            .unwrap_err(),
+        ctx.set_default_verify_paths().unwrap_err(),
+        ctx.load_verify_locations(Some(Path::new("unused")), None)
+            .unwrap_err(),
+        ctx.add_client_ca(&cert).unwrap_err(),
+        ctx.set_certificate_file(Path::new("unused"), SslFiletype::PEM)
+            .unwrap_err(),
+        ctx.set_certificate_chain_file(Path::new("unused"))
+            .unwrap_err(),
+        ctx.set_certificate(&cert).unwrap_err(),
+        ctx.add_extra_chain_cert(X509::from_pem(CERT).unwrap())
+            .unwrap_err(),
+    ];
+
+    for error in errors {
+        assert!(error
+            .to_string()
+            .contains("not configured for X.509 certificates"));
+    }
+
+    let ctx = ctx.build();
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    let errors = [
+        ssl.set_verify_cert_store(X509StoreBuilder::new().unwrap().build())
+            .unwrap_err(),
+        ssl.set_certificate(&cert).unwrap_err(),
+        ssl.add_chain_cert(&cert).unwrap_err(),
+    ];
+
+    for error in errors {
+        assert!(error
+            .to_string()
+            .contains("not configured for X.509 certificates"));
+    }
+}
+
+#[test]
+fn ssl_custom_verify_callback_without_x509() {
+    let server = Server::builder().build();
+    let method = unsafe { SslMethod::tls_with_buffer() };
+    let ctx = SslContext::builder(method).unwrap().build();
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    let callback_called = called.clone();
+
+    ssl.set_custom_verify_callback(SslVerifyMode::PEER, move |_| {
+        callback_called.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let mut stream = ssl.connect(server.connect_tcp()).unwrap();
+    stream.read_exact(&mut [0]).unwrap();
+
+    assert!(called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn mismatched_context_certificate_support_returns_error() {
+    let x509_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    let method = unsafe { SslMethod::tls_with_buffer() };
+    let buffer_ctx = SslContext::builder(method).unwrap().build();
+    let mut ssl = Ssl::new(&x509_ctx).unwrap();
+
+    let error = ssl.set_ssl_context(&buffer_ctx).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("X.509 certificate support in old and new contexts doesn't match"));
 }
 
 #[test]
@@ -720,6 +869,38 @@ fn refcount_ssl_context() {
 }
 
 #[test]
+fn raw_ssl_preserves_context_before_first_context_swap() {
+    let initial_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    let mut ssl = unsafe { Ssl::from_ptr(crate::ffi::SSL_new(initial_ctx.as_ptr())) };
+
+    assert_eq!(ssl.session_ctx().as_ptr(), initial_ctx.as_ptr());
+
+    let replacement_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    ssl.set_ssl_context(&replacement_ctx).unwrap();
+
+    assert_eq!(ssl.ssl_context().as_ptr(), replacement_ctx.as_ptr());
+    assert_eq!(ssl.session_ctx().as_ptr(), initial_ctx.as_ptr());
+
+    let second_replacement_ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    ssl.set_ssl_context(&second_replacement_ctx).unwrap();
+
+    assert_eq!(ssl.ssl_context().as_ptr(), second_replacement_ctx.as_ptr());
+    assert_eq!(ssl.session_ctx().as_ptr(), initial_ctx.as_ptr());
+}
+
+#[test]
+fn raw_ssl_new_custom_verify() {
+    let server = Server::builder().build();
+    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    ctx.set_custom_verify_callback(SslVerifyMode::PEER, |_ssl| Ok(()));
+    let ctx = ctx.build();
+    let ssl = unsafe { Ssl::from_ptr(crate::ffi::SSL_new(ctx.as_ptr())) };
+    let mut stream = ssl.connect(server.connect_tcp()).unwrap();
+
+    stream.read_exact(&mut [0]).unwrap();
+}
+
+#[test]
 #[cfg_attr(target_os = "windows", ignore)]
 #[cfg_attr(all(target_os = "macos"), ignore)]
 fn default_verify_paths() {
@@ -862,6 +1043,10 @@ fn connector_valid_hostname() {
 
     let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_ca_file("test/root-ca.pem").unwrap();
+    connector
+        .cert_store_mut()
+        .verify_param_mut()
+        .set_time(fixture_verify_time());
 
     let s = server.connect_tcp();
     let mut s = connector.build().connect("foobar.com", s).unwrap();
@@ -876,6 +1061,10 @@ fn connector_invalid_hostname() {
 
     let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_ca_file("test/root-ca.pem").unwrap();
+    connector
+        .cert_store_mut()
+        .verify_param_mut()
+        .set_time(fixture_verify_time());
 
     let s = server.connect_tcp();
     connector.build().connect("bogus.com", s).unwrap_err();
@@ -887,6 +1076,10 @@ fn connector_invalid_no_hostname_verification() {
 
     let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_ca_file("test/root-ca.pem").unwrap();
+    connector
+        .cert_store_mut()
+        .verify_param_mut()
+        .set_time(fixture_verify_time());
 
     let s = server.connect_tcp();
     let mut s = connector
@@ -953,6 +1146,10 @@ fn test_mozilla_server(new: fn(SslMethod) -> Result<SslAcceptorBuilder, ErrorSta
 
     let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
     connector.set_ca_file("test/root-ca.pem").unwrap();
+    connector
+        .cert_store_mut()
+        .verify_param_mut()
+        .set_time(fixture_verify_time());
     let connector = connector.build();
 
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -1010,6 +1207,62 @@ fn client_ca_list() {
     ctx.set_client_ca_list(names);
 }
 
+fn crypto_buffer_stack(bytes: &[u8]) -> Stack<CryptoBuffer> {
+    let mut stack = Stack::new().unwrap();
+    stack
+        .push(CryptoBuffer::copy_from_slice(bytes).unwrap())
+        .unwrap();
+    stack
+}
+
+#[test]
+fn client_ca_stack() {
+    let context_name = X509::from_pem(ROOT_CERT)
+        .unwrap()
+        .subject_name()
+        .to_der()
+        .unwrap();
+    let connection_name = X509::from_pem(CERT)
+        .unwrap()
+        .subject_name()
+        .to_der()
+        .unwrap();
+    assert_ne!(context_name, connection_name);
+
+    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    ctx.set_client_ca_stack(crypto_buffer_stack(&context_name));
+
+    unsafe {
+        let names = ffi::SSL_CTX_get_client_CA_list(ctx.as_ptr());
+        assert!(!names.is_null());
+        let names = StackRef::<X509Name>::from_ptr(names);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].to_der().unwrap(), context_name);
+    }
+
+    let ctx = ctx.build();
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    ssl.set_client_ca_stack(crypto_buffer_stack(&connection_name));
+
+    unsafe {
+        let names = ffi::SSL_get_client_CA_list(ssl.as_ptr());
+        assert!(!names.is_null());
+        let names = StackRef::<X509Name>::from_ptr(names);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].to_der().unwrap(), connection_name);
+    }
+}
+
+#[test]
+fn client_ca_stack_supports_buffer_contexts() {
+    let mut ctx = SslContext::builder(unsafe { SslMethod::tls_with_buffer() }).unwrap();
+    ctx.set_client_ca_stack(crypto_buffer_stack(b"context CA"));
+
+    let ctx = ctx.build();
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    ssl.set_client_ca_stack(crypto_buffer_stack(b"connection CA"));
+}
+
 #[test]
 fn keying_export() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1021,7 +1274,7 @@ fn keying_export() {
     let guard = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
         let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
-        ctx.set_certificate_file(Path::new("test/cert.pem"), SslFiletype::PEM)
+        ctx.set_certificate_file(Path::new("src/ssl/test/cert.pem"), SslFiletype::PEM)
             .unwrap();
         ctx.set_private_key_file(Path::new("test/key.pem"), SslFiletype::PEM)
             .unwrap();
@@ -1127,25 +1380,206 @@ fn psk_ciphers() {
 }
 
 #[test]
-fn sni_callback_swapped_ctx() {
-    static CALLED_BACK: AtomicBool = AtomicBool::new(false);
+fn psk_callbacks_use_initial_context_after_context_swap() {
+    const CIPHER: &str = "PSK-AES128-CBC-SHA";
+    const PSK: &[u8] = b"thisisaverysecurekey";
+    const CLIENT_IDENT: &[u8] = b"thisisaclient";
+    let initial_client_called = Arc::new(AtomicBool::new(false));
+    let initial_client_called_result = initial_client_called.clone();
+    let initial_server_called = Arc::new(AtomicBool::new(false));
+    let initial_server_called_result = initial_server_called.clone();
+    let replacement_client_called = Arc::new(AtomicBool::new(false));
+    let replacement_client_called_result = replacement_client_called.clone();
+    let replacement_server_called = Arc::new(AtomicBool::new(false));
+    let replacement_server_called_result = replacement_server_called.clone();
+
+    let mut server = Server::builder();
+    server.ctx().set_cipher_list(CIPHER).unwrap();
+    server.ctx().set_psk_server_callback(Box::new(
+        move |_: &mut SslRef, identity: Option<&[u8]>, psk: &mut [u8]| {
+            assert_eq!(identity.unwrap_or(&[]), CLIENT_IDENT);
+            psk[..PSK.len()].copy_from_slice(PSK);
+            initial_server_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+
+    let mut replacement_context = SslContext::builder(SslMethod::tls()).unwrap();
+    replacement_context.set_psk_server_callback(Box::new(
+        move |_: &mut SslRef, identity: Option<&[u8]>, psk: &mut [u8]| {
+            assert_eq!(identity.unwrap_or(&[]), CLIENT_IDENT);
+            psk[..PSK.len()].copy_from_slice(PSK);
+            replacement_server_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+    let replacement_context = replacement_context.build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_context).unwrap());
+
+    let server = server.build();
+    let mut client = server.client();
+    client.ctx().set_options(SslOptions::NO_TLSV1_3);
+    client.ctx().set_cipher_list(CIPHER).unwrap();
+    client.ctx().set_psk_client_callback(Box::new(
+        move |_: &mut SslRef, _: Option<&[u8]>, identity: &mut [u8], psk: &mut [u8]| {
+            identity[..CLIENT_IDENT.len()].copy_from_slice(CLIENT_IDENT);
+            identity[CLIENT_IDENT.len()] = 0;
+            psk[..PSK.len()].copy_from_slice(PSK);
+            initial_client_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8], &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+    let mut client = client.build().builder();
+
+    let mut replacement_context = SslContext::builder(SslMethod::tls()).unwrap();
+    replacement_context.set_psk_client_callback(Box::new(
+        move |_: &mut SslRef, _: Option<&[u8]>, identity: &mut [u8], psk: &mut [u8]| {
+            identity[..CLIENT_IDENT.len()].copy_from_slice(CLIENT_IDENT);
+            identity[CLIENT_IDENT.len()] = 0;
+            psk[..PSK.len()].copy_from_slice(PSK);
+            replacement_client_called.store(true, Ordering::SeqCst);
+            Ok(PSK.len())
+        },
+    )
+        as Box<
+            dyn Fn(&mut SslRef, Option<&[u8]>, &mut [u8], &mut [u8]) -> Result<usize, ErrorStack>
+                + Send
+                + Sync,
+        >);
+    let replacement_context = replacement_context.build();
+    client.ssl().set_ssl_context(&replacement_context).unwrap();
+
+    client.connect();
+
+    assert!(initial_client_called_result.load(Ordering::SeqCst));
+    assert!(initial_server_called_result.load(Ordering::SeqCst));
+    assert!(!replacement_client_called_result.load(Ordering::SeqCst));
+    assert!(!replacement_server_called_result.load(Ordering::SeqCst));
+}
+
+#[test]
+fn sni_callback_uses_replacement_context_after_context_swap() {
+    type Callback = Box<dyn Fn(&mut SslRef, &mut SslAlert) -> Result<(), SniError> + Send + Sync>;
+
+    let initial_called = Arc::new(AtomicBool::new(false));
+    let initial_called_result = initial_called.clone();
+    let replacement_called = Arc::new(AtomicBool::new(false));
+    let replacement_called_result = replacement_called.clone();
+
+    let mut server = Server::builder();
+    server
+        .ctx()
+        .set_servername_callback(Box::new(move |_: &mut SslRef, _: &mut SslAlert| {
+            replacement_called.store(true, Ordering::SeqCst);
+            Ok(())
+        }) as Callback);
+
+    let mut session_ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    session_ctx.set_servername_callback(Box::new(move |_: &mut SslRef, _: &mut SslAlert| {
+        initial_called.store(true, Ordering::SeqCst);
+        Ok(())
+    }) as Callback);
+
+    let replacement_ctx = mem::replace(server.ctx(), session_ctx).build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_ctx).unwrap());
+
+    let server = server.build();
+    server.client().connect();
+
+    assert!(!initial_called_result.load(Ordering::SeqCst));
+    assert!(replacement_called_result.load(Ordering::SeqCst));
+}
+
+#[test]
+fn sni_callback_falls_back_to_session_ctx_after_context_swap() {
+    type Callback = Box<dyn Fn(&mut SslRef, &mut SslAlert) -> Result<(), SniError> + Send + Sync>;
+
+    let initial_called = Arc::new(AtomicBool::new(false));
+    let initial_called_result = initial_called.clone();
 
     let mut server = Server::builder();
 
-    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
-    ctx.set_servername_callback(|_, _| {
-        CALLED_BACK.store(true, Ordering::SeqCst);
+    let mut session_ctx = SslContext::builder(SslMethod::tls()).unwrap();
+    session_ctx.set_servername_callback(Box::new(move |_: &mut SslRef, _: &mut SslAlert| {
+        initial_called.store(true, Ordering::SeqCst);
         Ok(())
-    });
+    }) as Callback);
 
-    let keyed_ctx = mem::replace(server.ctx(), ctx).build();
-    server.ssl_cb(move |ssl| ssl.set_ssl_context(&keyed_ctx).unwrap());
+    let replacement_ctx = mem::replace(server.ctx(), session_ctx).build();
+    server.ssl_cb(move |ssl| ssl.set_ssl_context(&replacement_ctx).unwrap());
 
     let server = server.build();
-
     server.client().connect();
 
-    assert!(CALLED_BACK.load(Ordering::SeqCst));
+    assert!(initial_called_result.load(Ordering::SeqCst));
+}
+
+struct SniContextDropSentinel(Arc<AtomicBool>);
+
+impl Drop for SniContextDropSentinel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn sni_callback_retains_selected_context_during_invocation() {
+    let context_dropped = Arc::new(AtomicBool::new(false));
+    let context_dropped_result = context_dropped.clone();
+    let callback_called = Arc::new(AtomicBool::new(false));
+    let callback_called_result = callback_called.clone();
+    let dropped_during_callback = Arc::new(AtomicBool::new(false));
+    let dropped_during_callback_result = dropped_during_callback.clone();
+    let sentinel_index = SslContext::new_ex_index::<SniContextDropSentinel>().unwrap();
+
+    let mut server = Server::builder();
+    server.ssl_cb(move |ssl| {
+        let session_ctx = ssl.ssl_context().to_owned();
+        let mut replacement_ctx = SslContext::builder(SslMethod::tls()).unwrap();
+        replacement_ctx
+            .set_certificate_chain_file("src/ssl/test/cert.pem")
+            .unwrap();
+        replacement_ctx
+            .set_private_key_file("test/key.pem", SslFiletype::PEM)
+            .unwrap();
+        replacement_ctx.set_ex_data(
+            sentinel_index,
+            SniContextDropSentinel(context_dropped.clone()),
+        );
+        let context_dropped = context_dropped.clone();
+        let callback_called = callback_called.clone();
+        let dropped_during_callback = dropped_during_callback.clone();
+        replacement_ctx.set_servername_callback(move |ssl, _| {
+            ssl.set_ssl_context(&session_ctx).unwrap();
+            dropped_during_callback.store(context_dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+            callback_called.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let replacement_ctx = replacement_ctx.build();
+        ssl.set_ssl_context(&replacement_ctx).unwrap();
+    });
+
+    let server = server.build();
+    server.client().connect();
+
+    assert!(callback_called_result.load(Ordering::SeqCst));
+    assert!(!dropped_during_callback_result.load(Ordering::SeqCst));
+    assert!(context_dropped_result.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -1232,6 +1666,203 @@ fn test_get_ciphers() {
 }
 
 #[test]
+fn cipher_id() {
+    let id = SslCipherId::ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+    assert_eq!(id.as_raw(), 0xc02f);
+    assert_eq!(SslCipherId::from(0xc02f), id);
+    assert_eq!(u16::from(id), 0xc02f);
+    assert_eq!(id.name(), Some("ECDHE-RSA-AES128-GCM-SHA256"));
+
+    let cipher = SslCipher::from_id(id).unwrap();
+    assert_eq!(cipher.id(), id);
+    assert_eq!(cipher.protocol_id(), id.as_raw());
+    assert_eq!(
+        cipher.key_exchange_nid().unwrap().as_raw(),
+        crate::ffi::NID_kx_ecdhe
+    );
+    assert_eq!(SslCipher::from_value(id.as_raw()).unwrap().id(), id);
+}
+
+#[test]
+fn removed_cipher_ids() {
+    assert_eq!(SslCipherId::RSA_WITH_RC4_128_SHA.as_raw(), 0x0005);
+    assert_eq!(SslCipherId::ECDHE_RSA_WITH_RC4_128_SHA.as_raw(), 0xc011);
+    assert_eq!(
+        SslCipherId::ECDHE_RSA_WITH_AES_256_CBC_SHA384.as_raw(),
+        0xc028
+    );
+    assert_eq!(
+        SslCipherId::ECDHE_RSA_WITH_3DES_EDE_CBC_SHA.as_raw(),
+        0xc012
+    );
+    assert_eq!(SslCipherId::ECDHE_ECDSA_WITH_RC4_128_SHA.as_raw(), 0xc007);
+    assert_eq!(
+        SslCipherId::ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA.as_raw(),
+        0xc008
+    );
+}
+
+#[test]
+fn psk_cipher_ids() {
+    assert_eq!(SslCipherId::PSK_WITH_AES_128_CBC_SHA.as_raw(), 0x008c);
+    assert_eq!(SslCipherId::PSK_WITH_AES_256_CBC_SHA.as_raw(), 0x008d);
+    assert_eq!(SslCipherId::ECDHE_PSK_WITH_AES_128_CBC_SHA.as_raw(), 0xc035);
+    assert_eq!(SslCipherId::ECDHE_PSK_WITH_AES_256_CBC_SHA.as_raw(), 0xc036);
+    assert_eq!(
+        SslCipherId::ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256.as_raw(),
+        0xccac
+    );
+    assert_eq!(
+        SslCipherId::ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256.name(),
+        Some("ECDHE-PSK-CHACHA20-POLY1305")
+    );
+}
+
+#[test]
+fn unknown_cipher_id() {
+    assert_eq!(SslCipherId::from_raw(u16::MAX).name(), None);
+}
+
+#[test]
+fn cipher_id_debug() {
+    assert_eq!(
+        format!("{:?}", SslCipherId::AES_128_GCM_SHA256),
+        "TLS_AES_128_GCM_SHA256"
+    );
+
+    for (id, name) in [
+        (SslCipherId::RSA_WITH_RC4_128_SHA, "RC4-SHA"),
+        (SslCipherId::ECDHE_RSA_WITH_RC4_128_SHA, "ECDHE-RSA-RC4-SHA"),
+        (
+            SslCipherId::ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+            "ECDHE-RSA-DES-CBC3-SHA",
+        ),
+        (SslCipherId::RSA_WITH_AES_256_CBC_SHA256, "AES256-SHA256"),
+        (
+            SslCipherId::ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+            "ECDHE-RSA-AES256-SHA384",
+        ),
+        (SslCipherId::RSA_WITH_AES_128_CBC_SHA256, "AES128-SHA256"),
+        (
+            SslCipherId::ECDHE_ECDSA_WITH_RC4_128_SHA,
+            "ECDHE-ECDSA-RC4-SHA",
+        ),
+        (
+            SslCipherId::ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA,
+            "ECDHE-ECDSA-DES-CBC3-SHA",
+        ),
+        (
+            SslCipherId::ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+            "ECDHE-ECDSA-AES256-SHA384",
+        ),
+    ] {
+        assert_eq!(id.name(), None);
+        assert_eq!(format!("{id:?}"), name);
+    }
+
+    assert_eq!(
+        format!("{:?}", SslCipherId::from_raw(u16::MAX)),
+        "SslCipherId(0xffff)"
+    );
+}
+
+#[test]
+fn tls13_cipher_list_debug() {
+    let list = Tls13CipherList::new(&[
+        &[],
+        &[SslCipherId::AES_256_GCM_SHA384],
+        &[
+            SslCipherId::AES_128_GCM_SHA256,
+            SslCipherId::CHACHA20_POLY1305_SHA256,
+        ],
+    ]);
+
+    assert_eq!(list.len(), 3);
+    assert!(!list.is_empty());
+    assert_eq!(
+        format!("{list:?}"),
+        "Tls13CipherList { groups: [[TLS_AES_256_GCM_SHA384], [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256]] }"
+    );
+
+    let list = Tls13CipherList::default();
+    assert!(list.is_empty());
+    assert_eq!(format!("{list:?}"), "Tls13CipherList { groups: [] }");
+}
+
+#[test]
+fn set_tls13_cipher_list() {
+    let server_ciphers = Tls13CipherList::new(&[&[
+        SslCipherId::AES_128_GCM_SHA256,
+        SslCipherId::AES_256_GCM_SHA384,
+    ]]);
+    let mut server = Server::builder();
+    server
+        .ctx()
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    server.ctx().set_tls13_cipher_list(&server_ciphers).unwrap();
+    let server = server.build();
+
+    let client_ciphers = Tls13CipherList::new(&[
+        &[SslCipherId::CHACHA20_POLY1305_SHA256],
+        &[SslCipherId::AES_256_GCM_SHA384],
+        &[SslCipherId::AES_128_GCM_SHA256],
+    ]);
+    let mut client = server.client().build().builder();
+    client
+        .ssl()
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    client.ssl().set_tls13_cipher_list(&client_ciphers).unwrap();
+
+    let stream = client.connect();
+    assert_eq!(
+        stream.ssl().current_cipher().unwrap().id(),
+        SslCipherId::AES_256_GCM_SHA384
+    );
+}
+
+#[test]
+fn reject_invalid_tls13_cipher_list() {
+    let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+
+    let duplicate = Tls13CipherList::new(&[&[
+        SslCipherId::AES_128_GCM_SHA256,
+        SslCipherId::AES_128_GCM_SHA256,
+    ]]);
+    assert!(ctx.set_tls13_cipher_list(&duplicate).is_err());
+
+    let legacy = Tls13CipherList::new(&[&[SslCipherId::ECDHE_RSA_WITH_AES_128_GCM_SHA256]]);
+    assert!(ctx.set_tls13_cipher_list(&legacy).is_err());
+
+    assert!(ctx
+        .set_tls13_cipher_list(&Tls13CipherList::default())
+        .is_ok());
+}
+
+#[test]
+fn set_ssl_cipher_list() {
+    let ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    ssl.set_cipher_list("AES128-GCM-SHA256:not-a-cipher")
+        .unwrap();
+
+    let cipher_ids: Vec<_> = ssl.ciphers().iter().map(|cipher| cipher.id()).collect();
+    assert_eq!(cipher_ids, [SslCipherId::RSA_WITH_AES_128_GCM_SHA256]);
+}
+
+#[test]
+fn set_strict_ssl_cipher_list() {
+    let ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+    let mut ssl = Ssl::new(&ctx).unwrap();
+
+    ssl.set_strict_cipher_list("AES128-GCM-SHA256").unwrap();
+    assert!(ssl
+        .set_strict_cipher_list("AES128-GCM-SHA256:not-a-cipher")
+        .is_err());
+}
+
+#[test]
 fn test_set_compliance() {
     let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
     ctx.set_compliance_policy(CompliancePolicy::FIPS_202205)
@@ -1313,6 +1944,79 @@ fn test_info_callback() {
 }
 
 #[test]
+fn test_msg_callback() {
+    const CLIENT_HELLO: u8 = 1;
+    const SERVER_HELLO: u8 = 2;
+
+    let wrote_client_hello = Arc::new(AtomicBool::new(false));
+    let received_server_hello = Arc::new(AtomicBool::new(false));
+    let observed_header = Arc::new(AtomicBool::new(false));
+
+    let server = Server::builder().build();
+    let mut client = server.client();
+    client.ctx().set_msg_callback({
+        let wrote_client_hello = wrote_client_hello.clone();
+        let received_server_hello = received_server_hello.clone();
+        let observed_header = observed_header.clone();
+        move |_, message| {
+            if message.content_type() == SslContentType::HEADER {
+                assert_eq!(message.version(), 0);
+                assert_eq!(message.handshake_type(), None);
+                observed_header.store(true, Ordering::Relaxed);
+            } else if message.content_type() == SslContentType::HANDSHAKE {
+                assert_eq!(message.handshake_type(), message.bytes().first().copied());
+                match (message.is_written(), message.handshake_type()) {
+                    (true, Some(CLIENT_HELLO)) => {
+                        wrote_client_hello.store(true, Ordering::Relaxed);
+                    }
+                    (false, Some(SERVER_HELLO)) => {
+                        received_server_hello.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    client.connect();
+
+    assert!(wrote_client_hello.load(Ordering::Relaxed));
+    assert!(received_server_hello.load(Ordering::Relaxed));
+    assert!(observed_header.load(Ordering::Relaxed));
+    assert_eq!(
+        SslContentType::HANDSHAKE.as_raw(),
+        crate::ffi::SSL3_RT_HANDSHAKE
+    );
+}
+
+#[test]
+fn msg_callback_uses_originating_context_after_context_swap() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let result = calls.clone();
+
+    let server = Server::builder().build();
+    let mut client = server.client();
+    client
+        .ctx()
+        .set_msg_callback(move |_, _| _ = calls.fetch_add(1, Ordering::Relaxed));
+    let mut client = client.build().builder();
+
+    let replacement_context = SslContext::builder(SslMethod::tls()).unwrap().build();
+    client.ssl().set_ssl_context(&replacement_context).unwrap();
+    client.connect();
+
+    assert_ne!(result.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn empty_ssl_message_has_empty_slice() {
+    let message =
+        unsafe { SslMessage::from_raw(0, 0, SslContentType::HEADER.as_raw(), std::ptr::null(), 0) };
+
+    assert!(message.bytes().is_empty());
+}
+
+#[test]
 fn test_ssl_set_compliance() {
     let ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
     let mut ssl = Ssl::new(&ctx).unwrap();
@@ -1361,6 +2065,130 @@ fn test_ssl_set_compliance() {
 }
 
 #[test]
+fn test_all_compliance_policies() {
+    const FIPS_CIPHERS: &[&str] = &[
+        "ECDHE-ECDSA-AES128-GCM-SHA256",
+        "ECDHE-RSA-AES128-GCM-SHA256",
+        "ECDHE-ECDSA-AES256-GCM-SHA384",
+        "ECDHE-RSA-AES256-GCM-SHA384",
+    ];
+    const CNSA1_CIPHERS: &[&str] = &[
+        "ECDHE-ECDSA-AES256-GCM-SHA384",
+        "ECDHE-RSA-AES256-GCM-SHA384",
+        "AES256-GCM-SHA384",
+    ];
+
+    let policies = [
+        (
+            CompliancePolicy::FIPS_202609,
+            Some(SslVersion::TLS1_2),
+            Some(SslVersion::TLS1_3),
+            Some(FIPS_CIPHERS),
+            true,
+        ),
+        (
+            CompliancePolicy::CNSA_202407,
+            Some(SslVersion::TLS1_2),
+            Some(SslVersion::TLS1_3),
+            None,
+            false,
+        ),
+        (
+            CompliancePolicy::CNSA1_202603,
+            Some(SslVersion::TLS1_2),
+            Some(SslVersion::TLS1_3),
+            Some(CNSA1_CIPHERS),
+            true,
+        ),
+        (
+            CompliancePolicy::CNSA2_202603,
+            Some(SslVersion::TLS1_3),
+            Some(SslVersion::TLS1_3),
+            None,
+            false,
+        ),
+    ];
+
+    for (policy, min_version, max_version, expected_ciphers, server_preference) in policies {
+        let mut ctx_builder = SslContext::builder(SslMethod::tls()).unwrap();
+        ctx_builder.set_compliance_policy(policy).unwrap();
+        assert_eq!(
+            ctx_builder.min_proto_version(),
+            min_version,
+            "context minimum version for {policy:?}"
+        );
+        assert_eq!(
+            ctx_builder.max_proto_version(),
+            max_version,
+            "context maximum version for {policy:?}"
+        );
+        assert_eq!(
+            ctx_builder
+                .options()
+                .contains(SslOptions::CIPHER_SERVER_PREFERENCE),
+            server_preference,
+            "context server preference for {policy:?}"
+        );
+        if let Some(expected_ciphers) = expected_ciphers {
+            let ciphers: Vec<_> = ctx_builder
+                .ciphers()
+                .unwrap()
+                .into_iter()
+                .map(|cipher| cipher.name())
+                .collect();
+            assert_eq!(ciphers, expected_ciphers, "context ciphers for {policy:?}");
+        }
+
+        let ctx = SslContext::builder(SslMethod::tls()).unwrap().build();
+        let mut ssl = Ssl::new(&ctx).unwrap();
+        ssl.set_compliance_policy(policy).unwrap();
+        assert_eq!(
+            ssl.min_proto_version(),
+            min_version,
+            "SSL minimum version for {policy:?}"
+        );
+        assert_eq!(
+            ssl.max_proto_version(),
+            max_version,
+            "SSL maximum version for {policy:?}"
+        );
+        assert_eq!(
+            SslOptions::from_bits_retain(unsafe { crate::ffi::SSL_get_options(ssl.as_ptr()) })
+                .contains(SslOptions::CIPHER_SERVER_PREFERENCE),
+            server_preference,
+            "SSL server preference for {policy:?}"
+        );
+        if let Some(expected_ciphers) = expected_ciphers {
+            let ciphers: Vec<_> = ssl
+                .ciphers()
+                .into_iter()
+                .map(|cipher| cipher.name())
+                .collect();
+            assert_eq!(ciphers, expected_ciphers, "SSL ciphers for {policy:?}");
+        }
+    }
+
+    let mut server = Server::builder();
+    server
+        .ctx()
+        .set_compliance_policy(CompliancePolicy::CNSA_202407)
+        .unwrap();
+    let server = server.build();
+    let client_ciphers = Tls13CipherList::new(&[
+        &[SslCipherId::CHACHA20_POLY1305_SHA256],
+        &[SslCipherId::AES_128_GCM_SHA256],
+        &[SslCipherId::AES_256_GCM_SHA384],
+    ]);
+    let mut client = server.client().build().builder();
+    client.ssl().set_tls13_cipher_list(&client_ciphers).unwrap();
+    let stream = client.connect();
+    assert_eq!(
+        stream.ssl().current_cipher().unwrap().id(),
+        SslCipherId::AES_256_GCM_SHA384
+    );
+}
+
+#[test]
 fn ex_data_drop() {
     use crate::ssl::SslContextBuilder;
     use std::sync::atomic::AtomicU32;
@@ -1404,6 +2232,23 @@ fn ex_data_drop() {
 }
 
 #[test]
+fn signature_algorithm_key_type() {
+    assert_eq!(
+        SslSignatureAlgorithm::ML_DSA_44.key_type(),
+        Some(Id::ML_DSA_44)
+    );
+    assert_eq!(
+        SslSignatureAlgorithm::ML_DSA_65.key_type(),
+        Some(Id::ML_DSA_65)
+    );
+    assert_eq!(
+        SslSignatureAlgorithm::ML_DSA_87.key_type(),
+        Some(Id::ML_DSA_87)
+    );
+    assert_eq!(SslSignatureAlgorithm::from(u16::MAX).key_type(), None);
+}
+
+#[test]
 fn peer_signature_algorithm() {
     // Default handshake: client should observe the server's CertificateVerify signature.
     let server = Server::builder().build();
@@ -1430,8 +2275,7 @@ fn peer_signature_algorithm_mtls_server_sees_client() {
 
     let mut server_builder = Server::builder();
     {
-        let mut store = X509StoreBuilder::new().unwrap();
-        store.add_cert(X509::from_pem(ROOT_CERT).unwrap()).unwrap();
+        let store = fixture_verify_store();
         server_builder
             .ctx()
             .set_verify_cert_store(store.build())
@@ -1454,7 +2298,7 @@ fn peer_signature_algorithm_mtls_server_sees_client() {
     let mut client_builder = server.client_with_root_ca();
     client_builder
         .ctx()
-        .set_certificate_chain_file("test/cert.pem")
+        .set_certificate_chain_file("src/ssl/test/cert.pem")
         .unwrap();
     client_builder
         .ctx()
@@ -1515,8 +2359,7 @@ fn signature_algorithm_used_mtls_client() {
     // Client side mTLS: capture the sig scheme the client used in CertificateVerify.
     let mut server_builder = Server::builder();
     {
-        let mut store = X509StoreBuilder::new().unwrap();
-        store.add_cert(X509::from_pem(ROOT_CERT).unwrap()).unwrap();
+        let store = fixture_verify_store();
         server_builder
             .ctx()
             .set_verify_cert_store(store.build())
@@ -1531,7 +2374,7 @@ fn signature_algorithm_used_mtls_client() {
     let mut client_builder = server.client_with_root_ca();
     client_builder
         .ctx()
-        .set_certificate_chain_file("test/cert.pem")
+        .set_certificate_chain_file("src/ssl/test/cert.pem")
         .unwrap();
     client_builder
         .ctx()
@@ -1556,8 +2399,49 @@ fn signature_algorithm_used_mtls_client() {
 }
 
 // ===========================================================================
-// per-connection verify algorithm prefs
+// signing and verify algorithm prefs
 // ===========================================================================
+
+#[test]
+fn set_signing_algorithm_prefs_ctx_accepts_matching() {
+    let mut server_builder = Server::builder();
+    server_builder
+        .ctx()
+        .set_signing_algorithm_prefs(&[SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256])
+        .expect("signing prefs should be accepted");
+    let server = server_builder.build();
+
+    let s = server.client().connect();
+    let sa = s.ssl().peer_signature_algorithm().unwrap();
+    assert_eq!(sa, SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256);
+}
+
+#[test]
+fn set_signing_algorithm_prefs_ssl_accepts_matching() {
+    let mut server_builder = Server::builder();
+    server_builder.ssl_cb(|ssl| {
+        ssl.set_signing_algorithm_prefs(&[SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256])
+            .expect("signing prefs should be accepted");
+    });
+    let server = server_builder.build();
+
+    let s = server.client().connect();
+    let sa = s.ssl().peer_signature_algorithm().unwrap();
+    assert_eq!(sa, SslSignatureAlgorithm::RSA_PSS_RSAE_SHA256);
+}
+
+#[test]
+fn set_signing_algorithm_prefs_ssl_rejects_unsatisfiable() {
+    let mut server_builder = Server::builder();
+    server_builder.should_error();
+    server_builder.ssl_cb(|ssl| {
+        ssl.set_signing_algorithm_prefs(&[SslSignatureAlgorithm::ED25519])
+            .expect("signing prefs should be accepted by setter");
+    });
+    let server = server_builder.build();
+
+    let _err = server.client().connect_err();
+}
 
 #[test]
 fn set_verify_algorithm_prefs_ssl_accepts_matching() {

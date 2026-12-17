@@ -1,12 +1,12 @@
 use crate::ffi;
 use crate::x509::X509VerifyError;
-use libc::c_int;
 use openssl_macros::corresponds;
 use std::error;
 use std::error::Error as StdError;
 use std::ffi::CStr;
 use std::fmt;
 use std::io;
+use std::os::raw::c_int;
 
 use crate::error::ErrorStack;
 use crate::ssl::MidHandshakeSslStream;
@@ -47,6 +47,12 @@ impl ErrorCode {
         ErrorCode(ffi::SSL_ERROR_WANT_PRIVATE_KEY_OPERATION);
 
     pub const PENDING_TICKET: ErrorCode = ErrorCode(ffi::SSL_ERROR_PENDING_TICKET);
+
+    /// Early data was rejected by the peer.
+    ///
+    /// Treat the connection as failed and retry any operations associated with the rejected early
+    /// data on a new connection. The peer may still have processed the early data.
+    pub const EARLY_DATA_REJECTED: ErrorCode = ErrorCode(ffi::SSL_ERROR_EARLY_DATA_REJECTED);
 
     /// A non-recoverable IO error occurred.
     pub const SYSCALL: ErrorCode = ErrorCode(ffi::SSL_ERROR_SYSCALL);

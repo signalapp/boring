@@ -41,11 +41,11 @@
 //! ```
 
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::{c_int, c_long};
 use openssl_macros::corresponds;
 use std::ffi::CString;
 use std::fmt;
 use std::mem;
+use std::os::raw::{c_int, c_long};
 use std::ptr;
 
 use crate::bio::MemBioSlice;
@@ -88,6 +88,12 @@ impl Id {
     pub const X25519: Id = Id(ffi::EVP_PKEY_X25519);
     pub const X448: Id = Id(ffi::EVP_PKEY_X448);
     pub const HKDF: Id = Id(ffi::EVP_PKEY_HKDF);
+    pub const ML_DSA_44: Id = Id(ffi::EVP_PKEY_ML_DSA_44);
+    pub const ML_DSA_65: Id = Id(ffi::EVP_PKEY_ML_DSA_65);
+    pub const ML_DSA_87: Id = Id(ffi::EVP_PKEY_ML_DSA_87);
+    pub const ML_KEM_768: Id = Id(ffi::EVP_PKEY_ML_KEM_768);
+    pub const ML_KEM_1024: Id = Id(ffi::EVP_PKEY_ML_KEM_1024);
+    pub const XWING: Id = Id(ffi::EVP_PKEY_XWING);
 
     /// Creates a `Id` from an integer representation.
     #[must_use]
@@ -451,7 +457,7 @@ impl PKey<Private> {
         private_key_from_der,
         PKey<Private>,
         ffi::d2i_AutoPrivateKey,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 
     /// Deserializes a DER-formatted PKCS#8 unencrypted private key.
@@ -540,7 +546,7 @@ impl PKey<Public> {
         public_key_from_der,
         PKey<Public>,
         ffi::d2i_PUBKEY,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 }
 

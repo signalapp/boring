@@ -2,9 +2,9 @@
 
 use crate::ffi;
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::c_int;
 use openssl_macros::corresponds;
 use std::ffi::CString;
+use std::os::raw::c_int;
 use std::ptr;
 
 use crate::error::ErrorStack;
@@ -79,7 +79,7 @@ impl Pkcs12 {
         from_der,
         Pkcs12,
         ffi::d2i_PKCS12,
-        ::libc::size_t
+        usize
     }
 
     /// Creates a new builder for a protected pkcs12 certificate.

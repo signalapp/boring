@@ -13,6 +13,10 @@ use std::sync::Arc;
 use std::{io, iter};
 use tokio::net::TcpListener;
 
+mod common;
+
+use common::cert_fixture;
+
 #[tokio::test]
 async fn google() {
     let ssl = HttpsConnector::new().unwrap();
@@ -74,6 +78,9 @@ async fn localhost() {
     let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
 
     ssl.set_ca_file("tests/test/root-ca.pem").unwrap();
+    ssl.cert_store_mut()
+        .verify_param_mut()
+        .set_time(cert_fixture::VERIFY_TIME);
 
     use std::fs::File;
     use std::io::Write;
@@ -111,7 +118,7 @@ async fn localhost() {
 
 #[tokio::test]
 async fn alpn_h2() {
-    use boring::ssl::{self, AlpnError};
+    use boring::ssl::{AlpnError, AlpnProtocolList};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -125,8 +132,11 @@ async fn alpn_h2() {
         acceptor
             .set_private_key_file("tests/test/key.pem", SslFiletype::PEM)
             .unwrap();
-        acceptor.set_alpn_select_callback(|_, client| {
-            ssl::select_next_proto(b"\x02h2", client).ok_or(AlpnError::NOACK)
+        let supported = AlpnProtocolList::new(&[b"h2"]).unwrap();
+        acceptor.set_alpn_protocol_list_callback(move |_, client| {
+            supported
+                .select_list_preferred(client)
+                .ok_or(AlpnError::NOACK)
         });
         let acceptor = acceptor.build();
 
@@ -155,6 +165,9 @@ async fn alpn_h2() {
     let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
 
     ssl.set_ca_file("tests/test/root-ca.pem").unwrap();
+    ssl.cert_store_mut()
+        .verify_param_mut()
+        .set_time(cert_fixture::VERIFY_TIME);
 
     let mut ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
 
