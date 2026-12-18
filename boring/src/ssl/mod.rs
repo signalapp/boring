@@ -77,22 +77,23 @@ use std::slice;
 use std::str;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::crypto_buffer::CryptoBuffer;
 use crate::dh::DhRef;
 use crate::ec::EcKeyRef;
 use crate::error::ErrorStack;
 use crate::ex_data::Index;
-use crate::hmac::HmacCtxRef;
 use crate::nid::Nid;
 #[cfg(feature = "rpk")]
 use crate::pkey::Public;
-use crate::pkey::{HasPrivate, PKeyRef, Params, Private};
+use crate::pkey::{HasPrivate, Id, PKeyRef, Params, Private};
 use crate::srtp::{SrtpProtectionProfile, SrtpProtectionProfileRef};
 use crate::ssl::bio::BioMethod;
 use crate::ssl::callbacks::*;
 use crate::ssl::error::InnerError;
 use crate::stack::{Stack, StackRef, Stackable};
-use crate::symm::CipherCtxRef;
 use crate::try_int;
+#[cfg(feature = "credential")]
+use crate::util::ForeignTypeRefExt;
 use crate::x509::store::{X509Store, X509StoreBuilder, X509StoreBuilderRef, X509StoreRef};
 use crate::x509::verify::X509VerifyParamRef;
 use crate::x509::{
@@ -101,6 +102,7 @@ use crate::x509::{
 use crate::{cvt, cvt_0i, cvt_n, cvt_p, init};
 use crate::{ffi, free_data_box};
 
+pub use self::alpn::{AlpnProtocolList, AlpnProtocolListError, AlpnProtocolListIter};
 pub use self::async_callbacks::{
     AsyncPrivateKeyMethod, AsyncPrivateKeyMethodError, AsyncSelectCertError, BoxCustomVerifyFinish,
     BoxCustomVerifyFuture, BoxGetSessionFinish, BoxGetSessionFuture, BoxPrivateKeyMethodFinish,
@@ -114,7 +116,19 @@ pub use self::connector::{
 pub use self::credential::{SslCredential, SslCredentialBuilder, SslCredentialRef};
 pub use self::ech::{SslEchKeys, SslEchKeysRef};
 pub use self::error::{Error, ErrorCode, HandshakeError};
+pub use self::mock_clock::SslMockClockError;
+pub use self::scts::{BorrowedSctList, BufferedSctList, SctList, SctListError, SctListIter};
+pub use self::ticket_key::{
+    TicketCipher, TicketDecryptCipherCtx, TicketDecryptCipherReady, TicketEncryptCipherCtx,
+    TicketEncryptCipherReady, TicketHmacCtx, TicketHmacReady, TicketKeyCallbackResult, TicketKeyIv,
+    TicketKeyName, TicketKeyOperation, TicketKeyOutcome,
+};
+pub use self::trust_anchors::{
+    BorrowedTrustAnchorIdList, OwnedTrustAnchorIdList, TrustAnchorIdList, TrustAnchorIdListError,
+    TrustAnchorIdListIter,
+};
 
+mod alpn;
 mod async_callbacks;
 mod bio;
 mod callbacks;
@@ -123,9 +137,13 @@ mod connector;
 mod credential;
 mod ech;
 mod error;
+mod mock_clock;
 mod mut_only;
+mod scts;
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
+mod ticket_key;
+mod trust_anchors;
 
 bitflags! {
     /// Options controlling the behavior of an `SslContext`.
@@ -723,6 +741,85 @@ impl fmt::Display for SslVersion {
     }
 }
 
+/// The reason early data was accepted or rejected.
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SslEarlyDataReason(ffi::ssl_early_data_reason_t);
+
+impl SslEarlyDataReason {
+    /// The handshake has not progressed far enough for the early data status to be known.
+    pub const UNKNOWN: Self = Self(ffi::ssl_early_data_reason_t::ssl_early_data_unknown);
+
+    /// Early data is disabled for this connection.
+    pub const DISABLED: Self = Self(ffi::ssl_early_data_reason_t::ssl_early_data_disabled);
+
+    /// Early data was accepted.
+    pub const ACCEPTED: Self = Self(ffi::ssl_early_data_reason_t::ssl_early_data_accepted);
+
+    /// The negotiated protocol version does not support early data.
+    pub const PROTOCOL_VERSION: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_protocol_version);
+
+    /// The peer declined to offer or accept early data for an unknown reason.
+    pub const PEER_DECLINED: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_peer_declined);
+
+    /// The client did not offer a session.
+    pub const NO_SESSION_OFFERED: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_no_session_offered);
+
+    /// The server declined to resume the session.
+    pub const SESSION_NOT_RESUMED: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_session_not_resumed);
+
+    /// The session does not support early data.
+    pub const UNSUPPORTED_FOR_SESSION: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_unsupported_for_session);
+
+    /// The server sent a HelloRetryRequest.
+    pub const HELLO_RETRY_REQUEST: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_hello_retry_request);
+
+    /// The negotiated ALPN protocol did not match the session.
+    pub const ALPN_MISMATCH: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_alpn_mismatch);
+
+    /// The connection negotiated Channel ID, which is incompatible with early data.
+    pub const CHANNEL_ID: Self = Self(ffi::ssl_early_data_reason_t::ssl_early_data_channel_id);
+
+    /// The client and server ticket ages were too far apart.
+    pub const TICKET_AGE_SKEW: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_ticket_age_skew);
+
+    /// The QUIC parameters differ between this connection and the original.
+    pub const QUIC_PARAMETER_MISMATCH: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_quic_parameter_mismatch);
+
+    /// The application settings did not match the session.
+    pub const ALPS_MISMATCH: Self =
+        Self(ffi::ssl_early_data_reason_t::ssl_early_data_alps_mismatch);
+
+    /// Returns whether early data was accepted.
+    #[must_use]
+    pub fn is_accepted(&self) -> bool {
+        *self == Self::ACCEPTED
+    }
+
+    /// Returns the name of this reason, or `None` if it is unknown.
+    #[corresponds(SSL_early_data_reason_string)]
+    #[must_use]
+    pub fn name(&self) -> Option<&'static str> {
+        unsafe {
+            let name = ffi::SSL_early_data_reason_string(self.0);
+            if name.is_null() {
+                None
+            } else {
+                CStr::from_ptr(name).to_str().ok()
+            }
+        }
+    }
+}
+
 /// A signature verification algorithm.
 ///
 /// **WARNING**: The current implementation of `From` is unsound, as it's possible to create an
@@ -780,6 +877,12 @@ impl SslSignatureAlgorithm {
 
     pub const ML_DSA_87: SslSignatureAlgorithm = SslSignatureAlgorithm(0x0906);
 
+    /// Returns the IANA TLS SignatureScheme codepoint.
+    #[must_use]
+    pub const fn as_raw(&self) -> u16 {
+        self.0
+    }
+
     /// Returns the name of this signature algorithm, or `None` if unknown.
     ///
     /// For ECDSA algorithms the TLS 1.3 form is returned
@@ -796,6 +899,18 @@ impl SslSignatureAlgorithm {
             } else {
                 CStr::from_ptr(ptr).to_str().ok()
             }
+        }
+    }
+
+    /// Returns the key type associated with this signature algorithm, or `None` if unknown.
+    #[corresponds(SSL_get_signature_algorithm_key_type)]
+    #[must_use]
+    pub fn key_type(&self) -> Option<Id> {
+        let key_type = unsafe { ffi::SSL_get_signature_algorithm_key_type(self.0) };
+        if key_type == ffi::EVP_PKEY_NONE {
+            None
+        } else {
+            Some(Id::from_raw(key_type))
         }
     }
 }
@@ -815,13 +930,77 @@ impl From<u16> for SslSignatureAlgorithm {
     }
 }
 
+/// A signature algorithm in its two-byte wire encoding.
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct WireSignatureAlgorithm([u8; 2]);
+
+impl WireSignatureAlgorithm {
+    /// Returns the IANA TLS SignatureScheme codepoint.
+    #[must_use]
+    pub const fn as_raw(&self) -> u16 {
+        u16::from_be_bytes(self.0)
+    }
+}
+
+impl From<WireSignatureAlgorithm> for SslSignatureAlgorithm {
+    fn from(value: WireSignatureAlgorithm) -> Self {
+        Self(value.as_raw())
+    }
+}
+
+impl From<SslSignatureAlgorithm> for WireSignatureAlgorithm {
+    fn from(value: SslSignatureAlgorithm) -> Self {
+        Self(value.0.to_be_bytes())
+    }
+}
+
+impl PartialEq<SslSignatureAlgorithm> for WireSignatureAlgorithm {
+    fn eq(&self, other: &SslSignatureAlgorithm) -> bool {
+        SslSignatureAlgorithm::from(*self) == *other
+    }
+}
+
+impl PartialEq<WireSignatureAlgorithm> for SslSignatureAlgorithm {
+    fn eq(&self, other: &WireSignatureAlgorithm) -> bool {
+        *self == SslSignatureAlgorithm::from(*other)
+    }
+}
+
+/// Error returned when a ClientHello signature algorithms extension is malformed.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ClientHelloSigAlgsError;
+
+impl fmt::Display for ClientHelloSigAlgsError {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str("invalid ClientHello signature algorithms extension")
+    }
+}
+
+impl std::error::Error for ClientHelloSigAlgsError {}
+
+impl From<ClientHelloSigAlgsError> for SelectCertError {
+    fn from(_: ClientHelloSigAlgsError) -> Self {
+        Self::ERROR
+    }
+}
+
+impl From<ClientHelloSigAlgsError> for AsyncSelectCertError {
+    fn from(_: ClientHelloSigAlgsError) -> Self {
+        Self
+    }
+}
+
 /// A compliance policy.
+///
+/// See [`ssl_compliance_policy_t`].
+///
+/// [`ssl_compliance_policy_t`]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#ssl_compliance_policy_t
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct CompliancePolicy(ffi::ssl_compliance_policy_t);
 
 impl CompliancePolicy {
     /// Does nothing, however setting this does not undo other policies, so trying to set this is an error.
-    #[cfg(not(feature = "legacy-compat-deprecated"))]
     pub const NONE: Self = Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_none);
 
     /// Configures a TLS connection to try and be compliant with NIST requirements, but does not guarantee success.
@@ -829,11 +1008,27 @@ impl CompliancePolicy {
     pub const FIPS_202205: Self =
         Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_fips_202205);
 
+    /// Configures TLS 1.2 and 1.3 for NIST requirements, including post-quantum key agreement.
+    /// This policy can be called even if Boring is not built with FIPS.
+    pub const FIPS_202609: Self =
+        Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_fips_202609);
+
     /// Partially configures a TLS connection to be compliant with WPA3. Callers must enforce certificate chain requirements themselves.
     /// Use of this policy is less secure than the default and not recommended.
-    #[cfg(not(feature = "legacy-compat-deprecated"))]
     pub const WPA3_192_202304: Self =
         Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_wpa3_192_202304);
+
+    /// Configures TLS 1.3 to prefer AES-256-GCM over AES-128-GCM and ChaCha20-Poly1305.
+    pub const CNSA_202407: Self =
+        Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_cnsa_202407);
+
+    /// Configures TLS 1.2 and 1.3 for CNSA 1.0 requirements, including ML-KEM-1024 key agreement.
+    pub const CNSA1_202603: Self =
+        Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_cnsa1_202603);
+
+    /// Configures TLS 1.3 for CNSA 2.0 requirements, including ML-KEM-1024 key agreement.
+    pub const CNSA2_202603: Self =
+        Self(ffi::ssl_compliance_policy_t::ssl_compliance_policy_cnsa2_202603);
 }
 
 // IANA assigned identifier of compression algorithm. See https://www.rfc-editor.org/rfc/rfc8879.html#name-compression-algorithms
@@ -876,9 +1071,134 @@ pub fn select_next_proto<'a>(server: &'a [u8], client: &'a [u8]) -> Option<&'a [
         );
 
         if r == ffi::OPENSSL_NPN_NEGOTIATED {
+            // SAFETY: BoringSSL only negotiates a non-empty protocol from either input.
             Some(slice::from_raw_parts(out.cast_const(), outlen as usize))
         } else {
             None
+        }
+    }
+}
+
+/// The content type of a protocol message observed by a message callback.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct SslContentType(c_int);
+
+impl SslContentType {
+    /// A ChangeCipherSpec message.
+    pub const CHANGE_CIPHER_SPEC: Self = Self(ffi::SSL3_RT_CHANGE_CIPHER_SPEC);
+
+    /// An alert message.
+    pub const ALERT: Self = Self(ffi::SSL3_RT_ALERT);
+
+    /// A handshake message, including its header.
+    ///
+    /// In TLS, this is a complete message with a four-byte header. In DTLS, the header is
+    /// 12 bytes, and sent messages are reported once per fragment, including retransmissions.
+    pub const HANDSHAKE: Self = Self(ffi::SSL3_RT_HANDSHAKE);
+
+    /// A DTLS acknowledgement.
+    pub const ACK: Self = Self(ffi::SSL3_RT_ACK);
+
+    /// A TLS or DTLS record header.
+    pub const HEADER: Self = Self(ffi::SSL3_RT_HEADER);
+
+    /// A plaintext ClientHelloInner, including its handshake header and reconstructed outer
+    /// extensions.
+    pub const CLIENT_HELLO_INNER: Self = Self(ffi::SSL3_RT_CLIENT_HELLO_INNER);
+
+    /// A legacy SSLv2-compatible ClientHello.
+    pub const V2_CLIENT_HELLO: Self = Self(0);
+
+    /// Returns the raw native value.
+    #[must_use]
+    pub fn as_raw(&self) -> c_int {
+        self.0
+    }
+}
+
+/// A protocol message observed by a message callback.
+///
+/// Handshake messages are observed in plaintext, including TLS 1.3 messages which are encrypted
+/// on the wire.
+#[derive(Debug, Copy, Clone)]
+pub struct SslMessage<'a> {
+    written: bool,
+    version: c_int,
+    content_type: SslContentType,
+    bytes: &'a [u8],
+}
+
+impl<'a> SslMessage<'a> {
+    /// Returns whether this side sent the message rather than received it.
+    #[must_use]
+    pub fn is_written(&self) -> bool {
+        self.written
+    }
+
+    /// Returns the protocol version, or zero for record headers.
+    #[must_use]
+    pub fn version(&self) -> c_int {
+        self.version
+    }
+
+    /// Returns the message's content type.
+    #[must_use]
+    pub fn content_type(&self) -> SslContentType {
+        self.content_type
+    }
+
+    /// Returns the message bytes.
+    ///
+    /// In TLS, handshake messages begin with a four-byte header containing the handshake type and
+    /// message length. In DTLS, they begin with a 12-byte header which additionally contains the
+    /// message sequence, fragment offset, and fragment length.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Returns the handshake message type for handshake messages.
+    #[must_use]
+    pub fn handshake_type(&self) -> Option<u8> {
+        if self.content_type == SslContentType::HANDSHAKE
+            || self.content_type == SslContentType::CLIENT_HELLO_INNER
+        {
+            self.bytes.first().copied()
+        } else {
+            None
+        }
+    }
+
+    /// Wraps the arguments of a BoringSSL message callback.
+    ///
+    /// # Safety
+    ///
+    /// If `len` is non-zero, `buf` must point to `len` initialized bytes in one allocation which
+    /// remains live and unmodified for `'a`.
+    unsafe fn from_raw(
+        write_p: c_int,
+        version: c_int,
+        content_type: c_int,
+        buf: *const std::ffi::c_void,
+        len: usize,
+    ) -> Self {
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            assert!(!buf.is_null(), "BUG: non-empty SSL message has no buffer");
+            assert!(
+                len <= isize::MAX as usize,
+                "SSL message exceeds Rust slice bounds"
+            );
+            // SAFETY: guaranteed by the caller and checked above.
+            unsafe { slice::from_raw_parts(buf.cast(), len) }
+        };
+
+        Self {
+            written: write_p != 0,
+            version,
+            content_type: SslContentType(content_type),
+            bytes,
         }
     }
 }
@@ -922,53 +1242,6 @@ pub enum SslInfoCallbackValue {
     /// variant should only be present if the info callback was called with a `READ_ALERT` or
     /// `WRITE_ALERT` mode.
     Alert(SslInfoCallbackAlert),
-}
-
-/// Ticket key callback status.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum TicketKeyCallbackResult {
-    /// Abort the handshake.
-    Error,
-
-    /// Continue with a full handshake.
-    ///
-    /// When in decryption mode, this indicates that the peer supplied session ticket was not
-    /// recognized. When in encryption mode, this instructs boring to not send a session ticket.
-    ///
-    /// # Note
-    ///
-    /// This is a decryption specific status code when using the submoduled BoringSSL.
-    Noop,
-
-    /// Resumption callback was successful.
-    ///
-    /// When in decryption mode, attempt an abbreviated handshake via session resumption. When in
-    /// encryption mode, provide a new ticket to the client.
-    Success,
-
-    /// Resumption callback was successful. Attempt an abbreviated handshake, and additionally
-    /// provide new session tickets to the peer.
-    ///
-    /// Session resumption short-circuits some security checks of a full-handshake, in exchange for
-    /// potential performance gains. For this reason, a session ticket should only be valid for a
-    /// limited time. Providing the peer with renewed session tickets allows them to continue
-    /// session resumption with the new tickets.
-    ///
-    /// # Note
-    ///
-    /// This is a decryption specific status code.
-    DecryptSuccessRenew,
-}
-
-impl From<TicketKeyCallbackResult> for c_int {
-    fn from(value: TicketKeyCallbackResult) -> Self {
-        match value {
-            TicketKeyCallbackResult::Error => -1,
-            TicketKeyCallbackResult::Noop => 0,
-            TicketKeyCallbackResult::Success => 1,
-            TicketKeyCallbackResult::DecryptSuccessRenew => 2,
-        }
-    }
 }
 
 #[derive(Hash, Copy, Clone, PartialOrd, Ord, Eq, PartialEq, Debug)]
@@ -1154,10 +1427,6 @@ impl SslContextBuilder {
     ///
     /// To verify a certificate asynchronously, the callback may return `Err(SslVerifyError::Retry)`.
     /// The handshake will then pause with an error with code [`ErrorCode::WANT_CERTIFICATE_VERIFY`].
-    ///
-    /// # Panics
-    ///
-    /// This method panics if this `Ssl` is associated with a RPK context.
     #[corresponds(SSL_CTX_set_custom_verify)]
     pub fn set_custom_verify_callback<F>(&mut self, mode: SslVerifyMode, callback: F)
     where
@@ -1188,66 +1457,17 @@ impl SslContextBuilder {
         F: Fn(&mut SslRef, &mut SslAlert) -> Result<(), SniError> + 'static + Sync + Send,
     {
         unsafe {
-            // The SNI callback is somewhat unique in that the callback associated with the original
-            // context associated with an SSL can be used even if the SSL's context has been swapped
-            // out. When that happens, we wouldn't be able to look up the callback's state in the
-            // context's ex data. Instead, pass the pointer directly as the servername arg. It's
-            // still stored in ex data to manage the lifetime.
-
+            // The SNI callback is somewhat unique in that the callback associated with the
+            // original context may be used even if the SSL's context has been swapped out.
+            // BoringSSL passes the argument associated with the context whose callback it
+            // selected, preferring the current context and falling back to the original. Pass the
+            // context as that argument so `raw_sni` can look up callback state in the selected
+            // context and retain it throughout the invocation.
             let callback_index = SslContext::cached_ex_index::<F>();
-
             self.ctx.replace_ex_data(callback_index, callback);
-            let callback = self.ctx.ex_data(callback_index).unwrap();
-
-            let arg = ptr::from_ref(callback).cast_mut().cast();
-            ffi::SSL_CTX_set_tlsext_servername_arg(self.as_ptr(), arg);
+            ffi::SSL_CTX_set_tlsext_servername_arg(self.as_ptr(), self.as_ptr().cast());
             ffi::SSL_CTX_set_tlsext_servername_callback(self.as_ptr(), Some(raw_sni::<F>));
         }
-    }
-
-    /// Configures a custom session ticket key callback for session resumption.
-    ///
-    /// Session Resumption uses the security context (aka. session tickets) of a previous
-    /// connection to establish a new connection via an abbreviated handshake. Skipping portions of
-    /// a handshake can potentially yield performance gains.
-    ///
-    /// An attacker that compromises a server's session ticket key can impersonate the server and,
-    /// prior to TLS 1.3, retroactively decrypt all application traffic from sessions using that
-    /// ticket key. Thus ticket keys must be regularly rotated for forward secrecy.
-    ///
-    /// CipherCtx and HmacCtx are guaranteed to be initialized.
-    ///
-    /// # Panics
-    ///
-    /// This method panics if this `Ssl` is associated with a RPK context.
-    ///
-    /// # Safety
-    ///
-    /// The application is responsible for correctly setting the key_name, iv, encryption context
-    /// and hmac context. See the [`SSL_CTX_set_tlsext_ticket_key_cb`] docs for additional info.
-    ///
-    /// [`SSL_CTX_set_tlsext_ticket_key_cb`]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#SSL_CTX_set_tlsext_ticket_key_cb
-    #[corresponds(SSL_CTX_set_tlsext_ticket_key_cb)]
-    pub unsafe fn set_ticket_key_callback<F>(&mut self, callback: F)
-    where
-        F: Fn(
-                &SslRef,
-                &mut [u8; 16],
-                &mut [u8; ffi::EVP_MAX_IV_LENGTH as usize],
-                &mut CipherCtxRef,
-                &mut HmacCtxRef,
-                bool,
-            ) -> TicketKeyCallbackResult
-            + 'static
-            + Sync
-            + Send,
-    {
-        self.ctx.check_x509();
-
-        unsafe {
-            self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
-            ffi::SSL_CTX_set_tlsext_ticket_key_cb(self.as_ptr(), Some(raw_ticket_key::<F>))
-        };
     }
 
     /// Sets the certificate verification depth.
@@ -1262,17 +1482,32 @@ impl SslContextBuilder {
         }
     }
 
+    /// Returns a mutable reference to the X509 verification configuration.
+    ///
+    /// # Panics
+    ///
+    /// This method panics if this context is not configured for X.509
+    /// certificates.
+    #[corresponds(SSL_CTX_get0_param)]
+    pub fn verify_param_mut(&mut self) -> &mut X509VerifyParamRef {
+        self.ctx.check_x509();
+
+        unsafe { X509VerifyParamRef::from_ptr_mut(ffi::SSL_CTX_get0_param(self.as_ptr())) }
+    }
+
     /// Sets a custom certificate store for verifying peer certificates.
     #[corresponds(SSL_CTX_set0_verify_cert_store)]
     pub fn set_verify_cert_store(&mut self, cert_store: X509Store) -> Result<(), ErrorStack> {
-        self.ctx.check_x509();
+        self.ctx.try_check_x509()?;
 
         unsafe {
             cvt(ffi::SSL_CTX_set0_verify_cert_store(
                 self.as_ptr(),
-                cert_store.into_ptr(),
-            ))
+                cert_store.as_ptr(),
+            ))?;
         }
+        mem::forget(cert_store); // into_ptr() would leak on error
+        Ok(())
     }
 
     /// Replaces the context's certificate store, and keeps it immutable.
@@ -1348,7 +1583,7 @@ impl SslContextBuilder {
     /// if present, or defaults specified at OpenSSL build time otherwise.
     #[corresponds(SSL_CTX_set_default_verify_paths)]
     pub fn set_default_verify_paths(&mut self) -> Result<(), ErrorStack> {
-        self.ctx.check_x509();
+        self.try_cert_store_mut()?;
 
         unsafe { cvt(ffi::SSL_CTX_set_default_verify_paths(self.as_ptr())) }
     }
@@ -1368,7 +1603,7 @@ impl SslContextBuilder {
         ca_file: Option<&Path>,
         ca_path: Option<&Path>,
     ) -> Result<(), ErrorStack> {
-        self.ctx.check_x509();
+        self.try_cert_store_mut()?;
 
         let ca_file = ca_file.map(path_to_cstring).transpose()?;
         let ca_path = ca_path.map(path_to_cstring).transpose()?;
@@ -1396,11 +1631,20 @@ impl SslContextBuilder {
         }
     }
 
+    /// Sets the DER-encoded CA names sent to clients when requesting client certificates.
+    ///
+    /// Each buffer must contain one DER-encoded X.509 distinguished name. These names only guide
+    /// client certificate selection and are not automatically trusted by this method.
+    #[corresponds(SSL_CTX_set0_client_CAs)]
+    pub fn set_client_ca_stack(&mut self, stack: Stack<CryptoBuffer>) {
+        unsafe { ffi::SSL_CTX_set0_client_CAs(self.as_ptr(), stack.into_ptr()) }
+    }
+
     /// Add the provided CA certificate to the list sent by the server to the client when
     /// requesting client-side TLS authentication.
     #[corresponds(SSL_CTX_add_client_CA)]
     pub fn add_client_ca(&mut self, cacert: &X509Ref) -> Result<(), ErrorStack> {
-        self.ctx.check_x509();
+        self.ctx.try_check_x509()?;
 
         unsafe { cvt(ffi::SSL_CTX_add_client_CA(self.as_ptr(), cacert.as_ptr())) }
     }
@@ -1436,7 +1680,7 @@ impl SslContextBuilder {
         file: P,
         file_type: SslFiletype,
     ) -> Result<(), ErrorStack> {
-        self.ctx.check_x509();
+        self.ctx.try_check_x509()?;
 
         let file = path_to_cstring(file.as_ref())?;
         unsafe {
@@ -1458,6 +1702,8 @@ impl SslContextBuilder {
         &mut self,
         file: P,
     ) -> Result<(), ErrorStack> {
+        self.ctx.try_check_x509()?;
+
         let file = path_to_cstring(file.as_ref())?;
         unsafe {
             cvt(ffi::SSL_CTX_use_certificate_chain_file(
@@ -1472,6 +1718,8 @@ impl SslContextBuilder {
     /// Use `add_extra_chain_cert` to add the remainder of the certificate chain.
     #[corresponds(SSL_CTX_use_certificate)]
     pub fn set_certificate(&mut self, cert: &X509Ref) -> Result<(), ErrorStack> {
+        self.ctx.try_check_x509()?;
+
         unsafe { cvt(ffi::SSL_CTX_use_certificate(self.as_ptr(), cert.as_ptr())) }
     }
 
@@ -1502,14 +1750,16 @@ impl SslContextBuilder {
     /// `set_certificate` to a trusted root.
     #[corresponds(SSL_CTX_add_extra_chain_cert)]
     pub fn add_extra_chain_cert(&mut self, cert: X509) -> Result<(), ErrorStack> {
-        self.ctx.check_x509();
+        self.ctx.try_check_x509()?;
 
         unsafe {
             cvt(ffi::SSL_CTX_add_extra_chain_cert(
                 self.as_ptr(),
-                cert.into_ptr(),
-            ))
+                cert.as_ptr(),
+            ))?;
         }
+        mem::forget(cert); // cert.into_ptr() would leak on error
+        Ok(())
     }
 
     /// Loads the private key from a file.
@@ -1538,17 +1788,15 @@ impl SslContextBuilder {
         unsafe { cvt(ffi::SSL_CTX_use_PrivateKey(self.as_ptr(), key.as_ptr())) }
     }
 
-    /// Sets the list of supported ciphers for protocols before TLSv1.3, ignoring meaningless entries.
+    /// Configures the cipher suites used by TLS 1.2 and earlier.
     ///
-    /// See [`SslContextBuilder::set_strict_cipher_list()`].
+    /// Unrecognized entries are ignored, but an empty resulting list is an error.
+    /// Prefer [`Self::set_strict_cipher_list`] to catch unrecognized entries.
+    /// This method does not affect TLS 1.3 cipher suites.
     ///
-    /// The `set_ciphersuites` method controls the cipher suites for TLSv1.3 in OpenSSL.
-    /// BoringSSL doesn't implement `set_ciphersuites`.
-    /// See [ssl.h](https://github.com/google/boringssl/blob/master/include/openssl/ssl.h#L1542-L1544).
+    /// See BoringSSL's [cipher suite configuration] for the list syntax.
     ///
-    /// See [`ciphers`] for details on the format.
-    ///
-    /// [`ciphers`]: https://www.openssl.org/docs/manmaster/apps/ciphers.html
+    /// [cipher suite configuration]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Cipher-suite-configuration
     #[corresponds(SSL_CTX_set_cipher_list)]
     pub fn set_cipher_list(&mut self, cipher_list: &str) -> Result<(), ErrorStack> {
         let cipher_list = CString::new(cipher_list).map_err(ErrorStack::internal_error)?;
@@ -1560,16 +1808,14 @@ impl SslContextBuilder {
         }
     }
 
-    /// Sets the list of supported ciphers for protocols before TLSv1.3 but do not
-    /// tolerate anything meaningless in the cipher list.
+    /// Configures the cipher suites used by TLS 1.2 and earlier.
     ///
-    /// The `set_ciphersuites` method controls the cipher suites for TLSv1.3 in OpenSSL.
-    /// BoringSSL doesn't implement `set_ciphersuites`.
-    /// See <https://github.com/google/boringssl/blob/main/include/openssl/ssl.h#L1685>
+    /// Unlike [`Self::set_cipher_list`], this returns an error for unrecognized
+    /// entries. This method does not affect TLS 1.3 cipher suites.
     ///
-    /// See [`ciphers`] for details on the format.
+    /// See BoringSSL's [cipher suite configuration] for the list syntax.
     ///
-    /// [`ciphers`]: <https://docs.openssl.org/master/man1/openssl-ciphers/>.
+    /// [cipher suite configuration]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Cipher-suite-configuration
     #[corresponds(SSL_CTX_set_strict_cipher_list)]
     pub fn set_strict_cipher_list(&mut self, cipher_list: &str) -> Result<(), ErrorStack> {
         let cipher_list = CString::new(cipher_list).map_err(ErrorStack::internal_error)?;
@@ -1577,6 +1823,26 @@ impl SslContextBuilder {
             cvt(ffi::SSL_CTX_set_strict_cipher_list(
                 self.as_ptr(),
                 cipher_list.as_ptr(),
+            ))
+        }
+    }
+
+    /// Sets the preferred TLS 1.3 cipher suites.
+    ///
+    /// An empty list restores BoringSSL's built-in preference order.
+    #[corresponds(SSL_CTX_set1_tls13_ciphers)]
+    pub fn set_tls13_cipher_list(
+        &mut self,
+        cipher_list: &Tls13CipherList,
+    ) -> Result<(), ErrorStack> {
+        // SAFETY: SslCipherId is transparent over u16, both arrays have cipher_list.len()
+        // elements, and BoringSSL copies their contents before returning.
+        unsafe {
+            cvt(ffi::SSL_CTX_set1_tls13_ciphers(
+                self.as_ptr(),
+                cipher_list.cipher_ids.as_ptr().cast(),
+                cipher_list.flags.as_ptr(),
+                cipher_list.len(),
             ))
         }
     }
@@ -1672,7 +1938,19 @@ impl SslContextBuilder {
         }
     }
 
-    /// Sets the protocols to sent to the server for Application Layer Protocol Negotiation (ALPN).
+    /// Sets the protocols to send to the server for Application Layer Protocol Negotiation (ALPN).
+    ///
+    /// The protocols are ordered by preference.
+    #[corresponds(SSL_CTX_set_alpn_protos)]
+    pub fn set_alpn_protocol_list(
+        &mut self,
+        protocols: &AlpnProtocolList<impl AsRef<[u8]>>,
+    ) -> Result<(), ErrorStack> {
+        self.set_alpn_protos(protocols.as_bytes())
+    }
+
+    /// Sets the serialized protocols to send to the server for Application Layer Protocol
+    /// Negotiation (ALPN).
     ///
     /// The input must be in ALPN "wire format". It consists of a sequence of supported protocol
     /// names prefixed by their byte length. For example, the protocol list consisting of `spdy/1`
@@ -1711,6 +1989,30 @@ impl SslContextBuilder {
         }
     }
 
+    /// Sets the callback used by a server to select a protocol from an [`AlpnProtocolList`].
+    ///
+    /// The callback is provided with the client's validated protocol list. It should return one of
+    /// those protocols on success. [`AlpnProtocolList::select_input_preferred`] and
+    /// [`AlpnProtocolList::select_list_preferred`] implement client- and server-preference
+    /// selection, respectively.
+    #[corresponds(SSL_CTX_set_alpn_select_cb)]
+    pub fn set_alpn_protocol_list_callback<F>(&mut self, callback: F)
+    where
+        F: for<'a> Fn(&mut SslRef, AlpnProtocolList<&'a [u8]>) -> Result<&'a [u8], AlpnError>
+            + 'static
+            + Sync
+            + Send,
+    {
+        unsafe {
+            self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
+            ffi::SSL_CTX_set_alpn_select_cb(
+                self.as_ptr(),
+                Some(callbacks::raw_alpn_select::<F>),
+                ptr::null_mut(),
+            );
+        }
+    }
+
     /// Sets the callback used by a server to select a protocol for Application Layer Protocol
     /// Negotiation (ALPN).
     ///
@@ -1726,14 +2028,9 @@ impl SslContextBuilder {
     where
         F: for<'a> Fn(&mut SslRef, &'a [u8]) -> Result<&'a [u8], AlpnError> + 'static + Sync + Send,
     {
-        unsafe {
-            self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
-            ffi::SSL_CTX_set_alpn_select_cb(
-                self.as_ptr(),
-                Some(callbacks::raw_alpn_select::<F>),
-                ptr::null_mut(),
-            );
-        }
+        self.set_alpn_protocol_list_callback(move |ssl, protocols| {
+            callback(ssl, protocols.into_bytes())
+        });
     }
 
     /// Sets a callback that is called before most ClientHello processing and before the decision whether
@@ -1831,17 +2128,33 @@ impl SslContextBuilder {
     where
         M: PrivateKeyMethod,
     {
+        struct ContextPrivateKeyMethodSource;
+
+        impl callbacks::PrivateKeyMethodSource for ContextPrivateKeyMethodSource {
+            type Owner = SslContext;
+
+            fn get_owner(ssl: &SslRef) -> Option<Self::Owner> {
+                Some(ssl.ssl_context().to_owned())
+            }
+
+            fn get_callback<M>(owner: &Self::Owner) -> Option<&M>
+            where
+                M: PrivateKeyMethod,
+            {
+                owner.ex_data(SslContext::cached_ex_index::<M>())
+            }
+        }
+
+        let table: &'static _ = &ffi::SSL_PRIVATE_KEY_METHOD {
+            sign: Some(callbacks::raw_sign::<M, ContextPrivateKeyMethodSource>),
+            decrypt: Some(callbacks::raw_decrypt::<M, ContextPrivateKeyMethodSource>),
+            complete: Some(callbacks::raw_complete::<M, ContextPrivateKeyMethodSource>),
+        };
+
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<M>(), method);
 
-            ffi::SSL_CTX_set_private_key_method(
-                self.as_ptr(),
-                &ffi::SSL_PRIVATE_KEY_METHOD {
-                    sign: Some(callbacks::raw_sign::<M>),
-                    decrypt: Some(callbacks::raw_decrypt::<M>),
-                    complete: Some(callbacks::raw_complete::<M>),
-                },
-            );
+            ffi::SSL_CTX_set_private_key_method(self.as_ptr(), table);
         }
     }
 
@@ -1871,16 +2184,27 @@ impl SslContextBuilder {
     ///
     #[corresponds(SSL_CTX_get_cert_store)]
     pub fn cert_store_mut(&mut self) -> &mut X509StoreBuilderRef {
-        self.ctx.check_x509();
+        self.try_cert_store_mut()
+            .expect("context must support X.509 and own its certificate store exclusively")
+    }
 
-        assert!(
-            !self.has_shared_cert_store,
-            "Shared X509Store can't be mutated. Use set_cert_store_builder() instead of set_cert_store()
-                or completely finish building the cert store setting it."
-        );
+    fn try_cert_store_mut(&mut self) -> Result<&mut X509StoreBuilderRef, ErrorStack> {
+        self.ctx.try_check_x509()?;
+
+        if self.has_shared_cert_store {
+            return Err(ErrorStack::internal_error_str(
+                "Shared X509Store can't be mutated. Use set_cert_store_builder() instead of \
+                 set_cert_store() or completely finish building the cert store before setting it.",
+            ));
+        }
+
         // OTOH, it's not safe to return a shared &X509Store when the builder owns it exclusively
 
-        unsafe { X509StoreBuilderRef::from_ptr_mut(ffi::SSL_CTX_get_cert_store(self.as_ptr())) }
+        Ok(
+            unsafe {
+                X509StoreBuilderRef::from_ptr_mut(ffi::SSL_CTX_get_cert_store(self.as_ptr()))
+            },
+        )
     }
 
     /// Sets the callback dealing with OCSP stapling.
@@ -2081,13 +2405,29 @@ impl SslContextBuilder {
         unsafe { ffi::SSL_CTX_sess_set_cache_size(self.as_ptr(), size.into()).into() }
     }
 
+    /// Sets the lifetime, in seconds, of TLS 1.3 sessions created by this context.
+    #[corresponds(SSL_CTX_set_session_psk_dhe_timeout)]
+    pub fn set_session_psk_dhe_timeout(&mut self, timeout: u32) {
+        unsafe { ffi::SSL_CTX_set_session_psk_dhe_timeout(self.as_ptr(), timeout) }
+    }
+
+    /// Configures whether early data is enabled for connections created from this context.
+    ///
+    /// # Security
+    ///
+    /// Early data is replayable by a network attacker. Callers must not send or process operations
+    /// that are unsafe to replay while [`SslRef::in_early_data`] returns true.
+    #[corresponds(SSL_CTX_set_early_data_enabled)]
+    pub fn set_early_data_enabled(&mut self, enabled: bool) {
+        unsafe { ffi::SSL_CTX_set_early_data_enabled(self.as_ptr(), enabled as _) }
+    }
+
     /// Sets the context's supported signature algorithms.
     ///
-    /// Prefer [`set_verify_algorithm_prefs`](Self::set_verify_algorithm_prefs),
-    /// which takes raw IANA codepoints rather than an OpenSSL-style colon-separated
-    /// string. Note that unlike `set_sigalgs_list`, `set_verify_algorithm_prefs`
-    /// only configures the verify preference list and does not also set the
-    /// signing algorithm prefs.
+    /// Prefer [`set_verify_algorithm_prefs`](Self::set_verify_algorithm_prefs) and
+    /// [`set_signing_algorithm_prefs`](Self::set_signing_algorithm_prefs), which take raw IANA
+    /// codepoints rather than an OpenSSL-style colon-separated string. Unlike `set_sigalgs_list`,
+    /// each method only configures its corresponding preference list.
     #[corresponds(SSL_CTX_set1_sigalgs_list)]
     pub fn set_sigalgs_list(&mut self, sigalgs: &str) -> Result<(), ErrorStack> {
         let sigalgs = CString::new(sigalgs).map_err(ErrorStack::internal_error)?;
@@ -2111,6 +2451,22 @@ impl SslContextBuilder {
         unsafe { ffi::SSL_CTX_set_permute_extensions(self.as_ptr(), enabled as _) }
     }
 
+    /// Sets the signature algorithms used when signing with this context's private key.
+    #[corresponds(SSL_CTX_set_signing_algorithm_prefs)]
+    pub fn set_signing_algorithm_prefs(
+        &mut self,
+        prefs: &[SslSignatureAlgorithm],
+    ) -> Result<(), ErrorStack> {
+        unsafe {
+            cvt_0i(ffi::SSL_CTX_set_signing_algorithm_prefs(
+                self.as_ptr(),
+                prefs.as_ptr().cast(),
+                prefs.len(),
+            ))
+            .map(|_| ())
+        }
+    }
+
     /// Sets the context's supported signature verification algorithms.
     #[corresponds(SSL_CTX_set_verify_algorithm_prefs)]
     pub fn set_verify_algorithm_prefs(
@@ -2125,12 +2481,6 @@ impl SslContextBuilder {
             ))
             .map(|_| ())
         }
-    }
-
-    /// Enables SCT requests on all client SSL handshakes.
-    #[corresponds(SSL_CTX_enable_signed_cert_timestamps)]
-    pub fn enable_signed_cert_timestamps(&mut self) {
-        unsafe { ffi::SSL_CTX_enable_signed_cert_timestamps(self.as_ptr()) }
     }
 
     /// Enables OCSP stapling on all client SSL handshakes.
@@ -2169,6 +2519,22 @@ impl SslContextBuilder {
         unsafe {
             self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
             ffi::SSL_CTX_set_info_callback(self.as_ptr(), Some(callbacks::raw_info_callback::<F>));
+        }
+    }
+
+    /// Sets a callback which observes protocol messages for connections created from this context.
+    ///
+    /// The callback runs synchronously inside the handshake and record layer. It does not observe
+    /// application data bodies.
+    #[corresponds(SSL_CTX_set_msg_callback)]
+    pub fn set_msg_callback<F>(&mut self, callback: F)
+    where
+        F: Fn(&SslRef, SslMessage<'_>) + Send + Sync + 'static,
+    {
+        unsafe {
+            self.replace_ex_data(SslContext::cached_ex_index::<F>(), callback);
+            ffi::SSL_CTX_set_msg_callback_arg(self.as_ptr(), self.as_ptr().cast());
+            ffi::SSL_CTX_set_msg_callback(self.as_ptr(), Some(callbacks::raw_msg_callback::<F>));
         }
     }
 
@@ -2351,9 +2717,15 @@ impl SslContextRef {
     }
 
     /// Returns a shared reference to the stack of certificates making up the chain from the leaf.
+    ///
+    /// # Panics
+    ///
+    /// This method panics if this context does not support X.509 certificates.
     #[corresponds(SSL_CTX_get_extra_chain_certs)]
     #[must_use]
     pub fn extra_chain_certs(&self) -> &StackRef<X509> {
+        self.check_x509();
+
         unsafe {
             let mut chain = ptr::null_mut();
             ffi::SSL_CTX_get_extra_chain_certs(self.as_ptr(), &mut chain);
@@ -2392,8 +2764,7 @@ impl SslContextRef {
     #[corresponds(SSL_CTX_set_ex_data)]
     unsafe fn set_ex_data<T>(&mut self, index: Index<SslContext, T>, data: T) {
         unsafe {
-            let data = Box::into_raw(Box::new(data));
-            ffi::SSL_CTX_set_ex_data(self.as_ptr(), index.as_raw(), data.cast());
+            crate::ex_data::set_boxed(self, ffi::SSL_CTX_set_ex_data, index, data);
         }
     }
 
@@ -2483,10 +2854,18 @@ impl SslContextRef {
 
     #[track_caller]
     fn check_x509(&self) {
-        assert!(
-            self.has_x509_support(),
-            "This context is not configured for X.509 certificates"
-        );
+        self.try_check_x509()
+            .expect("context must be configured for X.509 certificates");
+    }
+
+    fn try_check_x509(&self) -> Result<(), ErrorStack> {
+        if self.has_x509_support() {
+            Ok(())
+        } else {
+            Err(ErrorStack::internal_error_str(
+                "This context is not configured for X.509 certificates",
+            ))
+        }
     }
 
     /// Registers a list of ECH keys on the context. This list should contain new and old
@@ -2512,6 +2891,7 @@ impl SslContextRef {
                 return None;
             }
 
+            // SAFETY: BoringSSL's non-empty certificate-type array has allocated storage.
             Some(slice::from_raw_parts(
                 types.cast::<CertificateType>(),
                 types_len,
@@ -2552,8 +2932,40 @@ impl ClientHello<'_> {
             if result == 0 {
                 return None;
             }
+            // SAFETY: the extension points into the non-null ClientHello backing buffer.
             Some(slice::from_raw_parts(ptr, len))
         }
+    }
+
+    /// Returns the signature algorithms the peer is able to verify, or `None` if the extension is
+    /// absent. Returns an error if the extension is malformed.
+    ///
+    /// If TLS 1.2 is negotiated, `None` means BoringSSL uses the protocol's default signature
+    /// algorithms, not that the peer accepts none.
+    pub fn peer_verify_algorithms(
+        &self,
+    ) -> Result<Option<&[WireSignatureAlgorithm]>, ClientHelloSigAlgsError> {
+        let Some(extension) = self.get_extension(ExtensionType::SIGNATURE_ALGORITHMS) else {
+            return Ok(None);
+        };
+        if extension.len() < 2 {
+            return Err(ClientHelloSigAlgsError);
+        }
+
+        let (encoded_len, algorithms) = extension.split_at(2);
+        let encoded_len = u16::from_be_bytes([encoded_len[0], encoded_len[1]]) as usize;
+        if algorithms.is_empty() || algorithms.len() % 2 != 0 || encoded_len != algorithms.len() {
+            return Err(ClientHelloSigAlgsError);
+        }
+
+        // SAFETY: WireSignatureAlgorithm is transparent over two bytes, has byte alignment, and
+        // accepts every bit pattern. The extension length was checked to be even above.
+        Ok(Some(unsafe {
+            slice::from_raw_parts(
+                algorithms.as_ptr().cast::<WireSignatureAlgorithm>(),
+                algorithms.len() / 2,
+            )
+        }))
     }
 
     pub fn ssl_mut(&mut self) -> &mut SslRef {
@@ -2586,19 +2998,195 @@ impl ClientHello<'_> {
     /// Returns the raw data of the client hello message
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: BoringSSL points this at the parsed ClientHello backing buffer.
         unsafe { slice::from_raw_parts(self.0.client_hello, self.0.client_hello_len) }
     }
 
     /// Returns the client random data
     #[must_use]
     pub fn random(&self) -> &[u8] {
+        // SAFETY: BoringSSL points this at the parsed ClientHello backing buffer.
         unsafe { slice::from_raw_parts(self.0.random, self.0.random_len) }
     }
 
     /// Returns the raw list of ciphers supported by the client in its Client Hello record.
     #[must_use]
     pub fn ciphers(&self) -> &[u8] {
+        // SAFETY: BoringSSL points this at the parsed ClientHello backing buffer.
         unsafe { slice::from_raw_parts(self.0.cipher_suites, self.0.cipher_suites_len) }
+    }
+}
+
+/// The IANA protocol identifier of an SSL/TLS cipher suite.
+#[repr(transparent)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct SslCipherId(u16);
+
+impl fmt::Debug for SslCipherId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.name().or(match *self {
+            Self::RSA_WITH_RC4_128_SHA => Some("RC4-SHA"),
+            Self::ECDHE_RSA_WITH_RC4_128_SHA => Some("ECDHE-RSA-RC4-SHA"),
+            Self::ECDHE_RSA_WITH_3DES_EDE_CBC_SHA => Some("ECDHE-RSA-DES-CBC3-SHA"),
+            Self::RSA_WITH_AES_256_CBC_SHA256 => Some("AES256-SHA256"),
+            Self::ECDHE_RSA_WITH_AES_256_CBC_SHA384 => Some("ECDHE-RSA-AES256-SHA384"),
+            Self::RSA_WITH_AES_128_CBC_SHA256 => Some("AES128-SHA256"),
+            Self::ECDHE_ECDSA_WITH_RC4_128_SHA => Some("ECDHE-ECDSA-RC4-SHA"),
+            Self::ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA => Some("ECDHE-ECDSA-DES-CBC3-SHA"),
+            Self::ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 => Some("ECDHE-ECDSA-AES256-SHA384"),
+            _ => None,
+        });
+
+        match name {
+            Some(name) => f.write_str(name),
+            None => write!(f, "SslCipherId({:#06x})", self.as_raw()),
+        }
+    }
+}
+
+impl SslCipherId {
+    // BoringSSL no longer exposes constants for some disabled cipher suites,
+    // but their protocol IDs remain stable and may still appear in logs.
+    pub const RSA_WITH_RC4_128_SHA: Self = Self(0x0005);
+    pub const ECDHE_RSA_WITH_RC4_128_SHA: Self = Self(0xc011);
+    pub const RSA_WITH_3DES_EDE_CBC_SHA: Self = Self(0x000a);
+    pub const ECDHE_RSA_WITH_3DES_EDE_CBC_SHA: Self = Self(0xc012);
+    pub const RSA_WITH_AES_256_CBC_SHA: Self = Self(0x0035);
+    pub const PSK_WITH_AES_256_CBC_SHA: Self = Self(0x008d);
+    pub const RSA_WITH_AES_256_CBC_SHA256: Self = Self(0x003d);
+    pub const RSA_WITH_AES_256_GCM_SHA384: Self = Self(0x009d);
+    pub const ECDHE_RSA_WITH_AES_256_CBC_SHA: Self = Self(0xc014);
+    pub const ECDHE_PSK_WITH_AES_256_CBC_SHA: Self = Self(0xc036);
+    pub const ECDHE_RSA_WITH_AES_256_CBC_SHA384: Self = Self(0xc028);
+    pub const ECDHE_RSA_WITH_AES_256_GCM_SHA384: Self = Self(0xc030);
+    pub const RSA_WITH_AES_128_CBC_SHA: Self = Self(0x002f);
+    pub const PSK_WITH_AES_128_CBC_SHA: Self = Self(0x008c);
+    pub const RSA_WITH_AES_128_CBC_SHA256: Self = Self(0x003c);
+    pub const RSA_WITH_AES_128_GCM_SHA256: Self = Self(0x009c);
+    pub const ECDHE_RSA_WITH_AES_128_CBC_SHA: Self = Self(0xc013);
+    pub const ECDHE_PSK_WITH_AES_128_CBC_SHA: Self = Self(0xc035);
+    pub const ECDHE_RSA_WITH_AES_128_CBC_SHA256: Self = Self(0xc027);
+    pub const ECDHE_RSA_WITH_AES_128_GCM_SHA256: Self = Self(0xc02f);
+    pub const ECDHE_ECDSA_WITH_RC4_128_SHA: Self = Self(0xc007);
+    pub const ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA: Self = Self(0xc008);
+    pub const ECDHE_ECDSA_WITH_AES_256_CBC_SHA: Self = Self(0xc00a);
+    pub const ECDHE_ECDSA_WITH_AES_256_CBC_SHA384: Self = Self(0xc024);
+    pub const ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: Self = Self(0xc02c);
+    pub const ECDHE_ECDSA_WITH_AES_128_CBC_SHA: Self = Self(0xc009);
+    pub const ECDHE_ECDSA_WITH_AES_128_CBC_SHA256: Self = Self(0xc023);
+    pub const ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: Self = Self(0xc02b);
+    pub const ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: Self = Self(0xcca8);
+    pub const ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: Self = Self(0xcca9);
+    pub const ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256: Self = Self(0xccac);
+    pub const CHACHA20_POLY1305_SHA256: Self = Self(0x1303);
+    pub const AES_128_GCM_SHA256: Self = Self(0x1301);
+    pub const AES_256_GCM_SHA384: Self = Self(0x1302);
+
+    /// Creates an `SslCipherId` from its 16-bit IANA protocol identifier.
+    #[must_use]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the 16-bit IANA protocol identifier.
+    #[must_use]
+    pub const fn as_raw(&self) -> u16 {
+        self.0
+    }
+
+    /// Returns the BoringSSL name of this cipher suite, or `None` if unknown.
+    #[must_use]
+    pub fn name(&self) -> Option<&'static str> {
+        SslCipher::from_id(*self).map(|cipher| cipher.name())
+    }
+}
+
+impl From<u16> for SslCipherId {
+    fn from(value: u16) -> Self {
+        Self::from_raw(value)
+    }
+}
+
+impl From<SslCipherId> for u16 {
+    fn from(value: SslCipherId) -> Self {
+        value.0
+    }
+}
+
+/// An ordered list of TLS 1.3 cipher suite preference groups.
+///
+/// Groups are ordered from most to least preferred. Cipher suites within the same group have equal
+/// preference, allowing a server to select between them using the client's preference order.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct Tls13CipherList {
+    cipher_ids: Vec<SslCipherId>,
+    flags: Vec<u32>,
+}
+
+impl Tls13CipherList {
+    const EQUAL_PREFERENCE_WITH_NEXT: u32 = ffi::SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT as u32;
+
+    /// Creates a cipher list from preference groups.
+    ///
+    /// Empty groups are ignored. BoringSSL validates the cipher suite IDs when the list is applied
+    /// to an SSL context or connection.
+    #[must_use]
+    pub fn new(groups: &[&[SslCipherId]]) -> Self {
+        let len = groups.iter().map(|group| group.len()).sum();
+        let mut cipher_ids = Vec::with_capacity(len);
+        let mut flags = Vec::with_capacity(len);
+
+        for group in groups {
+            for (index, cipher_id) in group.iter().copied().enumerate() {
+                cipher_ids.push(cipher_id);
+                flags.push(if index + 1 == group.len() {
+                    0
+                } else {
+                    Self::EQUAL_PREFERENCE_WITH_NEXT
+                });
+            }
+        }
+
+        Self { cipher_ids, flags }
+    }
+
+    /// Returns the number of cipher suites in the list.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cipher_ids.len()
+    }
+
+    /// Returns whether the list contains no cipher suites.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cipher_ids.is_empty()
+    }
+}
+
+impl fmt::Debug for Tls13CipherList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tls13CipherList")
+            .field("groups", &Tls13CipherGroupsDebug(self))
+            .finish()
+    }
+}
+
+struct Tls13CipherGroupsDebug<'a>(&'a Tls13CipherList);
+
+impl fmt::Debug for Tls13CipherGroupsDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        let mut group_start = 0;
+
+        for (index, flag) in self.0.flags.iter().enumerate() {
+            if flag & Tls13CipherList::EQUAL_PREFERENCE_WITH_NEXT == 0 {
+                list.entry(&&self.0.cipher_ids[group_start..=index]);
+                group_start = index + 1;
+            }
+        }
+
+        debug_assert_eq!(group_start, self.0.cipher_ids.len());
+        list.finish()
     }
 }
 
@@ -2607,6 +3195,13 @@ impl ClientHello<'_> {
 pub struct SslCipher(&'static SslCipherRef);
 
 impl SslCipher {
+    /// Returns the cipher with the provided IANA protocol identifier, or
+    /// `None` if BoringSSL does not recognize it.
+    #[must_use]
+    pub fn from_id(id: SslCipherId) -> Option<Self> {
+        Self::from_value(id.as_raw())
+    }
+
     #[corresponds(SSL_get_cipher_by_value)]
     #[must_use]
     pub fn from_value(value: u16) -> Option<Self> {
@@ -2661,6 +3256,12 @@ unsafe impl ForeignTypeRef for SslCipherRef {
 }
 
 impl SslCipherRef {
+    /// Returns the IANA protocol identifier of the cipher.
+    #[must_use]
+    pub fn id(&self) -> SslCipherId {
+        SslCipherId::from_raw(self.protocol_id())
+    }
+
     /// Returns the IANA number of the cipher.
     #[corresponds(SSL_CIPHER_get_protocol_id)]
     #[must_use]
@@ -2738,6 +3339,18 @@ impl SslCipherRef {
         unsafe { ffi::SSL_CIPHER_is_aead(self.as_ptr()) != 0 }
     }
 
+    /// Returns the NID corresponding to the cipher's key exchange.
+    #[corresponds(SSL_CIPHER_get_kx_nid)]
+    #[must_use]
+    pub fn key_exchange_nid(&self) -> Option<Nid> {
+        let n = unsafe { ffi::SSL_CIPHER_get_kx_nid(self.as_ptr()) };
+        if n == ffi::NID_undef {
+            None
+        } else {
+            Some(Nid::from_raw(n))
+        }
+    }
+
     /// Returns the NID corresponding to the cipher's authentication type.
     #[corresponds(SSL_CIPHER_get_auth_nid)]
     #[must_use]
@@ -2786,7 +3399,7 @@ impl SslSession {
         from_der,
         SslSession,
         ffi::d2i_SSL_SESSION,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 }
 
@@ -2809,8 +3422,58 @@ impl SslSessionRef {
         unsafe {
             let mut len = 0;
             let p = ffi::SSL_SESSION_get_id(self.as_ptr(), &mut len);
-            slice::from_raw_parts(p, len as usize)
+            if len == 0 {
+                &[]
+            } else {
+                // SAFETY: BoringSSL allocates storage for every non-empty session ID.
+                slice::from_raw_parts(p, len as usize)
+            }
         }
+    }
+
+    /// Returns the session ticket, or `None` if the session has no ticket.
+    #[corresponds(SSL_SESSION_get0_ticket)]
+    #[must_use = "the returned session ticket should be inspected"]
+    pub fn ticket(&self) -> Option<&[u8]> {
+        unsafe {
+            let mut ticket = ptr::null();
+            let mut len = 0;
+            ffi::SSL_SESSION_get0_ticket(self.as_ptr(), &mut ticket, &mut len);
+            if ticket.is_null() || len == 0 {
+                None
+            } else {
+                Some(slice::from_raw_parts(ticket, len))
+            }
+        }
+    }
+
+    /// Returns the session ID context.
+    #[corresponds(SSL_SESSION_get0_id_context)]
+    #[must_use]
+    pub fn id_context(&self) -> &[u8] {
+        unsafe {
+            let mut len = 0;
+            let context = ffi::SSL_SESSION_get0_id_context(self.as_ptr(), &mut len);
+            if context.is_null() || len == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(context, len as usize)
+            }
+        }
+    }
+
+    /// Returns the session ticket lifetime hint, in seconds, or zero if none was set.
+    #[corresponds(SSL_SESSION_get_ticket_lifetime_hint)]
+    #[must_use]
+    pub fn ticket_lifetime_hint(&self) -> u32 {
+        unsafe { ffi::SSL_SESSION_get_ticket_lifetime_hint(self.as_ptr()) }
+    }
+
+    /// Returns whether early data would be attempted with this session if enabled.
+    #[corresponds(SSL_SESSION_early_data_capable)]
+    #[must_use]
+    pub fn is_early_data_capable(&self) -> bool {
+        unsafe { ffi::SSL_SESSION_early_data_capable(self.as_ptr()) != 0 }
     }
 
     /// Returns the length of the master key.
@@ -2900,8 +3563,13 @@ impl Ssl {
         }
     }
 
+    /// Returns the process-wide extra data index associated with `T`.
+    ///
+    /// The index is allocated lazily on first use and reused by subsequent calls for the same
+    /// type. Callers must coordinate all uses of a given `T`, since they share one slot on every
+    /// [`Ssl`].
     // FIXME should return a result?
-    fn cached_ex_index<T>() -> Index<Ssl, T>
+    pub fn cached_ex_index<T>() -> Index<Ssl, T>
     where
         T: 'static + Sync + Send,
     {
@@ -2913,6 +3581,13 @@ impl Ssl {
                 .or_insert_with(|| Ssl::new_ex_index::<T>().unwrap().as_raw());
             Index::from_raw(idx)
         }
+    }
+
+    /// For back-compat with v4 only
+    #[doc(hidden)]
+    #[deprecated(note = "use Ssl::new")]
+    pub fn new_from_ref(ctx: &SslContextRef) -> Result<Ssl, ErrorStack> {
+        Self::new(ctx)
     }
 
     /// Creates a new [`Ssl`].
@@ -3031,6 +3706,13 @@ impl fmt::Debug for SslRef {
 }
 
 impl SslRef {
+    pub(crate) fn session_ctx(&self) -> SslContext {
+        self.ex_data(*SESSION_CTX_INDEX)
+            .map(|ctx| &**ctx)
+            .unwrap_or_else(|| self.ssl_context())
+            .to_owned()
+    }
+
     fn get_raw_rbio(&self) -> *mut ffi::BIO {
         unsafe { ffi::SSL_get_rbio(self.as_ptr()) }
     }
@@ -3054,10 +3736,84 @@ impl SslRef {
         SslOptions::from_bits_retain(bits)
     }
 
+    /// Configures the cipher suites used by TLS 1.2 and earlier.
+    ///
+    /// Unrecognized entries are ignored, but an empty resulting list is an error.
+    /// This method does not affect TLS 1.3 cipher suites.
+    ///
+    /// See BoringSSL's [cipher suite configuration] for the list syntax.
+    ///
+    /// [cipher suite configuration]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Cipher-suite-configuration
+    #[corresponds(SSL_set_cipher_list)]
+    pub fn set_cipher_list(&mut self, cipher_list: &str) -> Result<(), ErrorStack> {
+        let cipher_list = CString::new(cipher_list).map_err(ErrorStack::internal_error)?;
+        unsafe {
+            cvt(ffi::SSL_set_cipher_list(
+                self.as_ptr(),
+                cipher_list.as_ptr(),
+            ))
+        }
+    }
+
+    /// Configures the cipher suites used by TLS 1.2 and earlier.
+    ///
+    /// Unlike [`Self::set_cipher_list`], this returns an error for unrecognized
+    /// entries. This method does not affect TLS 1.3 cipher suites.
+    ///
+    /// See BoringSSL's [cipher suite configuration] for the list syntax.
+    ///
+    /// [cipher suite configuration]: https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#Cipher-suite-configuration
+    #[corresponds(SSL_set_strict_cipher_list)]
+    pub fn set_strict_cipher_list(&mut self, cipher_list: &str) -> Result<(), ErrorStack> {
+        let cipher_list = CString::new(cipher_list).map_err(ErrorStack::internal_error)?;
+        unsafe {
+            cvt(ffi::SSL_set_strict_cipher_list(
+                self.as_ptr(),
+                cipher_list.as_ptr(),
+            ))
+        }
+    }
+
+    /// Sets the preferred TLS 1.3 cipher suites.
+    ///
+    /// An empty list restores BoringSSL's built-in preference order.
+    #[corresponds(SSL_set1_tls13_ciphers)]
+    pub fn set_tls13_cipher_list(
+        &mut self,
+        cipher_list: &Tls13CipherList,
+    ) -> Result<(), ErrorStack> {
+        // SAFETY: SslCipherId is transparent over u16, both arrays have cipher_list.len()
+        // elements, and BoringSSL copies their contents before returning.
+        unsafe {
+            cvt(ffi::SSL_set1_tls13_ciphers(
+                self.as_ptr(),
+                cipher_list.cipher_ids.as_ptr().cast(),
+                cipher_list.flags.as_ptr(),
+                cipher_list.len(),
+            ))
+        }
+    }
+
     #[corresponds(SSL_set1_curves_list)]
     pub fn set_curves_list(&mut self, curves: &str) -> Result<(), ErrorStack> {
         let curves = CString::new(curves).map_err(ErrorStack::internal_error)?;
         unsafe { cvt_0i(ffi::SSL_set1_curves_list(self.as_ptr(), curves.as_ptr())).map(|_| ()) }
+    }
+
+    /// Sets the signature algorithms used when signing with this connection's private key.
+    #[corresponds(SSL_set_signing_algorithm_prefs)]
+    pub fn set_signing_algorithm_prefs(
+        &mut self,
+        prefs: &[SslSignatureAlgorithm],
+    ) -> Result<(), ErrorStack> {
+        unsafe {
+            cvt_0i(ffi::SSL_set_signing_algorithm_prefs(
+                self.as_ptr(),
+                prefs.as_ptr().cast(),
+                prefs.len(),
+            ))
+            .map(|_| ())
+        }
     }
 
     #[corresponds(SSL_set_verify_algorithm_prefs)]
@@ -3184,28 +3940,24 @@ impl SslRef {
     /// Sets a custom certificate store for verifying peer certificates.
     #[corresponds(SSL_set0_verify_cert_store)]
     pub fn set_verify_cert_store(&mut self, cert_store: X509Store) -> Result<(), ErrorStack> {
-        self.ssl_context().check_x509();
+        self.ssl_context().try_check_x509()?;
 
         unsafe {
             cvt(ffi::SSL_set0_verify_cert_store(
                 self.as_ptr(),
-                cert_store.into_ptr(),
-            ))
+                cert_store.as_ptr(),
+            ))?;
         }
+        mem::forget(cert_store); // into_ptr() would leak on error
+        Ok(())
     }
 
     /// Like [`SslContextBuilder::set_custom_verify_callback`].
-    ///
-    /// # Panics
-    ///
-    /// This method panics if this `Ssl` is associated with a RPK context.
     #[corresponds(SSL_set_custom_verify)]
     pub fn set_custom_verify_callback<F>(&mut self, mode: SslVerifyMode, callback: F)
     where
         F: Fn(&mut SslRef) -> Result<(), SslVerifyError> + 'static + Sync + Send,
     {
-        self.ssl_context().check_x509();
-
         unsafe {
             // this needs to be in an Arc since the callback can register a new callback!
             self.replace_ex_data(Ssl::cached_ex_index(), Arc::new(callback));
@@ -3237,6 +3989,17 @@ impl SslRef {
     #[corresponds(SSL_set_permute_extensions)]
     pub fn set_permute_extensions(&mut self, enabled: bool) {
         unsafe { ffi::SSL_set_permute_extensions(self.as_ptr(), enabled as _) }
+    }
+
+    /// Like [`SslContextBuilder::set_alpn_protocol_list`].
+    ///
+    /// [`SslContextBuilder::set_alpn_protocol_list`]: struct.SslContextBuilder.html#method.set_alpn_protocol_list
+    #[corresponds(SSL_set_alpn_protos)]
+    pub fn set_alpn_protocol_list(
+        &mut self,
+        protocols: &AlpnProtocolList<impl AsRef<[u8]>>,
+    ) -> Result<(), ErrorStack> {
+        self.set_alpn_protos(protocols.as_bytes())
     }
 
     /// Like [`SslContextBuilder::set_alpn_protos`].
@@ -3295,6 +4058,29 @@ impl SslRef {
         } else {
             Some(SslSignatureAlgorithm(sigalg))
         }
+    }
+
+    /// Returns the signature algorithms the peer is able to verify, or `None` if the peer did not
+    /// send them.
+    ///
+    /// With TLS 1.2, `None` means BoringSSL uses the protocol's default signature algorithms, not
+    /// that the peer accepts none.
+    ///
+    /// BoringSSL only defines this function during callbacks set by `SSL_CTX_set_cert_cb` and
+    /// `SSL_CTX_set_client_cert_cb`, or while the handshake is paused because of those callbacks.
+    /// Use [`ClientHello::peer_verify_algorithms`] during an earlier ClientHello callback.
+    #[corresponds(SSL_get0_peer_verify_algorithms)]
+    #[must_use]
+    pub fn peer_verify_algorithms(&self) -> Option<&[SslSignatureAlgorithm]> {
+        let mut algorithms = ptr::null();
+        let len = unsafe { ffi::SSL_get0_peer_verify_algorithms(self.as_ptr(), &mut algorithms) };
+        if len == 0 || algorithms.is_null() {
+            return None;
+        }
+
+        // SAFETY: BoringSSL's non-empty peer algorithm array has allocated storage and remains
+        // valid while the handshake is paused in the documented callback window.
+        Some(unsafe { slice::from_raw_parts(algorithms.cast(), len) })
     }
 
     /// Returns the signature algorithm this side used to sign the current TLS handshake,
@@ -3518,6 +4304,7 @@ impl SslRef {
             if data.is_null() {
                 None
             } else {
+                // SAFETY: BoringSSL returned a non-null protocol buffer of this length.
                 Some(slice::from_raw_parts(data, len as usize))
             }
         }
@@ -3627,13 +4414,27 @@ impl SslRef {
     /// It is most commonly used in the Server Name Indication (SNI) callback.
     #[corresponds(SSL_set_SSL_CTX)]
     pub fn set_ssl_context(&mut self, ctx: &SslContextRef) -> Result<(), ErrorStack> {
-        assert_eq!(
-            self.ssl_context().has_x509_support(),
-            ctx.has_x509_support(),
-            "X.509 certificate support in old and new contexts doesn't match",
-        );
+        if self.ssl_context().has_x509_support() != ctx.has_x509_support() {
+            return Err(ErrorStack::internal_error_str(
+                "X.509 certificate support in old and new contexts doesn't match",
+            ));
+        }
 
-        unsafe { cvt_p(ffi::SSL_set_SSL_CTX(self.as_ptr(), ctx.as_ptr())).map(|_| ()) }
+        let session_ctx = if self.ex_data(*SESSION_CTX_INDEX).is_none() {
+            Some(self.ssl_context().to_owned())
+        } else {
+            None
+        };
+
+        unsafe {
+            cvt_p(ffi::SSL_set_SSL_CTX(self.as_ptr(), ctx.as_ptr()))?;
+        }
+
+        if let Some(session_ctx) = session_ctx {
+            self.set_ex_data(*SESSION_CTX_INDEX, session_ctx);
+        }
+
+        Ok(())
     }
 
     /// Returns the context corresponding to the current connection.
@@ -3747,6 +4548,32 @@ impl SslRef {
         unsafe { ffi::SSL_session_reused(self.as_ptr()) != 0 }
     }
 
+    /// Returns the reason early data was accepted or rejected.
+    #[corresponds(SSL_get_early_data_reason)]
+    #[must_use]
+    pub fn early_data_reason(&self) -> SslEarlyDataReason {
+        let reason = unsafe { ffi::SSL_get_early_data_reason(self.as_ptr()) };
+        SslEarlyDataReason(reason)
+    }
+
+    /// Returns whether the connection is currently sending or receiving early data.
+    #[corresponds(SSL_in_early_data)]
+    #[must_use]
+    pub fn in_early_data(&self) -> bool {
+        unsafe { ffi::SSL_in_early_data(self.as_ptr()) != 0 }
+    }
+
+    /// Configures whether early data is enabled for this connection.
+    ///
+    /// # Security
+    ///
+    /// Early data is replayable by a network attacker. Callers must not send or process operations
+    /// that are unsafe to replay while [`Self::in_early_data`] returns true.
+    #[corresponds(SSL_set_early_data_enabled)]
+    pub fn set_early_data_enabled(&mut self, enabled: bool) {
+        unsafe { ffi::SSL_set_early_data_enabled(self.as_ptr(), enabled as _) }
+    }
+
     /// Sets the status response a client wishes the server to reply with.
     #[corresponds(SSL_set_tlsext_status_type)]
     pub fn set_status_type(&mut self, type_: StatusType) -> Result<(), ErrorStack> {
@@ -3769,6 +4596,7 @@ impl SslRef {
             if len == 0 {
                 None
             } else {
+                // SAFETY: a non-empty OCSP response is backed by a `CRYPTO_BUFFER`.
                 Some(slice::from_raw_parts(p, len))
             }
         }
@@ -3809,8 +4637,7 @@ impl SslRef {
         }
 
         unsafe {
-            let data = Box::into_raw(Box::new(data));
-            ffi::SSL_set_ex_data(self.as_ptr(), index.as_raw(), data.cast());
+            crate::ex_data::set_boxed(self, ffi::SSL_set_ex_data, index, data);
         }
     }
 
@@ -3890,6 +4717,8 @@ impl SslRef {
     /// Sets the certificate.
     #[corresponds(SSL_use_certificate)]
     pub fn set_certificate(&mut self, cert: &X509Ref) -> Result<(), ErrorStack> {
+        self.ssl_context().try_check_x509()?;
+
         unsafe {
             cvt(ffi::SSL_use_certificate(self.as_ptr(), cert.as_ptr()))?;
         }
@@ -3930,6 +4759,15 @@ impl SslRef {
         mem::forget(list);
     }
 
+    /// Sets the DER-encoded CA names sent to clients when requesting client certificates.
+    ///
+    /// Each buffer must contain one DER-encoded X.509 distinguished name. These names only guide
+    /// client certificate selection and are not automatically trusted by this method.
+    #[corresponds(SSL_set0_client_CAs)]
+    pub fn set_client_ca_stack(&mut self, stack: Stack<CryptoBuffer>) {
+        unsafe { ffi::SSL_set0_client_CAs(self.as_ptr(), stack.into_ptr()) }
+    }
+
     /// Sets the private key.
     #[corresponds(SSL_use_PrivateKey)]
     pub fn set_private_key<T>(&mut self, key: &PKeyRef<T>) -> Result<(), ErrorStack>
@@ -3958,6 +4796,8 @@ impl SslRef {
     /// Appends `cert` to the chain associated with the current certificate of `SSL`.
     #[corresponds(SSL_add1_chain_cert)]
     pub fn add_chain_cert(&mut self, cert: &X509Ref) -> Result<(), ErrorStack> {
+        self.ssl_context().try_check_x509()?;
+
         unsafe { cvt(ffi::SSL_add1_chain_cert(self.as_ptr(), cert.as_ptr())) }
     }
 
@@ -3997,6 +4837,7 @@ impl SslRef {
             if data.is_null() {
                 None
             } else {
+                // SAFETY: BoringSSL returned a non-null config buffer of this length.
                 Some(slice::from_raw_parts(data, len))
             }
         }
@@ -4019,6 +4860,7 @@ impl SslRef {
             if data.is_null() {
                 None
             } else {
+                // SAFETY: BoringSSL returned a non-null name buffer of this length.
                 Some(slice::from_raw_parts(data.cast::<u8>(), len))
             }
         }
@@ -4047,11 +4889,35 @@ impl SslRef {
         unsafe { cvt_0i(ffi::SSL_set_compliance_policy(self.as_ptr(), policy.0)).map(|_| ()) }
     }
 
+    /// Returns the credential selected for the current handshake.
+    ///
+    /// Returns `None` if there is no current handshake, credential selection has not completed, or
+    /// the handshake has completed and BoringSSL has released the handshake state.
+    ///
+    /// When using legacy context certificate APIs, this may return an internal BoringSSL credential
+    /// which has no application ex-data installed.
+    #[corresponds(SSL_get0_selected_credential)]
+    #[cfg(feature = "credential")]
+    #[must_use]
+    pub fn selected_credential(&self) -> Option<&SslCredentialRef> {
+        unsafe {
+            SslCredentialRef::from_const_ptr_opt(ffi::SSL_get0_selected_credential(self.as_ptr()))
+        }
+    }
+
     /// Adds a credential.
     #[corresponds(SSL_add1_credential)]
     #[cfg(feature = "credential")]
     pub fn add_credential(&mut self, credential: &SslCredentialRef) -> Result<(), ErrorStack> {
         unsafe { cvt_0i(ffi::SSL_add1_credential(self.as_ptr(), credential.as_ptr())).map(|_| ()) }
+    }
+
+    /// Removes all credentials configured on this connection, including the legacy certificate
+    /// chain and private key.
+    #[corresponds(SSL_certs_clear)]
+    #[cfg(feature = "credential")]
+    pub fn clear_credentials(&mut self) {
+        unsafe { ffi::SSL_certs_clear(self.as_ptr()) }
     }
 
     /// Returns the public key sent by the other peer, `None` if there is no ongoing handshake.
@@ -4117,6 +4983,7 @@ impl SslRef {
                 return None;
             }
 
+            // SAFETY: BoringSSL's non-empty certificate-type array has allocated storage.
             Some(slice::from_raw_parts(
                 types.cast::<CertificateType>(),
                 types_len,

@@ -1,8 +1,8 @@
 use crate::ffi;
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::{c_int, c_uint, c_ulong, time_t};
 use openssl_macros::corresponds;
 use std::net::IpAddr;
+use std::os::raw::{c_int, c_uint, c_ulong};
 
 use crate::error::ErrorStack;
 use crate::{cvt, cvt_p};
@@ -174,7 +174,7 @@ impl X509VerifyParamRef {
 
     /// Set the verification time, where time is of type time_t, traditionaly defined as seconds since the epoch
     #[corresponds(X509_VERIFY_PARAM_set_time)]
-    pub fn set_time(&mut self, time: time_t) {
+    pub fn set_time(&mut self, time: ffi::time_t) {
         unsafe { ffi::X509_VERIFY_PARAM_set_time(self.as_ptr(), time) }
     }
 

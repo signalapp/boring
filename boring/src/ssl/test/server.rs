@@ -2,6 +2,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 
+use foreign_types::ForeignType;
+
+use crate::ffi;
 use crate::ssl::{
     HandshakeError, Ssl, SslContext, SslContextBuilder, SslFiletype, SslMethod, SslRef, SslStream,
 };
@@ -22,7 +25,8 @@ impl Drop for Server {
 impl Server {
     pub fn builder() -> Builder {
         let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
-        ctx.set_certificate_chain_file("test/cert.pem").unwrap();
+        ctx.set_certificate_chain_file("src/ssl/test/cert.pem")
+            .unwrap();
         ctx.set_private_key_file("test/key.pem", SslFiletype::PEM)
             .unwrap();
 
@@ -33,6 +37,7 @@ impl Server {
             err_cb: Box::new(|_| {}),
             should_error: false,
             expected_connections_count: 1,
+            raw_ssl_new: false,
         }
     }
 
@@ -51,12 +56,31 @@ impl Server {
             err_cb: Box::new(|_| {}),
             should_error: false,
             expected_connections_count: 1,
+            raw_ssl_new: false,
+        }
+    }
+
+    #[cfg(feature = "credential")]
+    pub fn builder_empty() -> Builder {
+        Builder {
+            ctx: SslContext::builder(SslMethod::tls()).unwrap(),
+            ssl_cb: Box::new(|_| {}),
+            io_cb: Box::new(|_| {}),
+            err_cb: Box::new(|_| {}),
+            should_error: false,
+            expected_connections_count: 1,
+            raw_ssl_new: false,
         }
     }
 
     pub fn client(&self) -> ClientBuilder {
+        let mut ctx = SslContext::builder(SslMethod::tls()).unwrap();
+        ctx.cert_store_mut()
+            .verify_param_mut()
+            .set_time(super::fixture_verify_time());
+
         ClientBuilder {
-            ctx: SslContext::builder(SslMethod::tls()).unwrap(),
+            ctx,
             addr: self.addr,
         }
     }
@@ -81,6 +105,7 @@ pub struct Builder {
     err_cb: Box<dyn FnMut(HandshakeError<TcpStream>) + Send>,
     should_error: bool,
     expected_connections_count: usize,
+    raw_ssl_new: bool,
 }
 
 impl Builder {
@@ -116,6 +141,10 @@ impl Builder {
         self.expected_connections_count = count;
     }
 
+    pub fn raw_ssl_new(&mut self) {
+        self.raw_ssl_new = true;
+    }
+
     pub fn build(self) -> Server {
         let ctx = self.ctx.build();
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -125,11 +154,17 @@ impl Builder {
         let mut err_cb = self.err_cb;
         let should_error = self.should_error;
         let mut count = self.expected_connections_count;
+        let raw_ssl_new = self.raw_ssl_new;
 
         let handle = thread::spawn(move || {
             while count > 0 {
                 let socket = socket.accept().unwrap().0;
-                let mut ssl = Ssl::new(&ctx).unwrap();
+                let mut ssl = if raw_ssl_new {
+                    let ptr = unsafe { crate::cvt_p(ffi::SSL_new(ctx.as_ptr())).unwrap() };
+                    unsafe { Ssl::from_ptr(ptr) }
+                } else {
+                    Ssl::new(&ctx).unwrap()
+                };
 
                 ssl_cb(&mut ssl);
 

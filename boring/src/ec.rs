@@ -16,9 +16,9 @@
 //! [`Nid`]: ../nid/struct.Nid.html
 //! [Eliptic Curve Cryptography]: https://wiki.openssl.org/index.php/Elliptic_Curve_Cryptography
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::c_int;
 use openssl_macros::corresponds;
 use std::fmt;
+use std::os::raw::c_int;
 use std::ptr;
 
 use crate::bn::{BigNumContextRef, BigNumRef};
@@ -728,7 +728,7 @@ impl EcKey<Public> {
         public_key_from_der,
         EcKey<Public>,
         ffi::d2i_EC_PUBKEY,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 }
 
@@ -804,7 +804,7 @@ impl EcKey<Private> {
         private_key_from_der,
         EcKey<Private>,
         ffi::d2i_ECPrivateKey,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 }
 

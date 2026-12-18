@@ -1,3 +1,129 @@
+5.7.2
+Notable behavior changes:
+- `X509StoreRef::objects` is deprecated and now unsafe because store mutations may invalidate the returned references.
+- X.509-only certificate APIs, including `SslContextBuilder::{set_default_verify_paths, set_ca_file, load_verify_locations}`, now return errors instead of reaching BoringSSL assertions for buffer contexts or shared certificate stores that cannot be mutated; per-connection custom verification remains supported for buffer contexts.
+- A new safe session ticket key handler supports AES-CBC ciphers.
+- New X.509 certificate revocation list APIs support parsing, building, storing, and supplying CRLs during verification.
+- `BORING_BSSL_SYSROOT` now configures CMake as well as bindgen for native builds.
+- Bundled `x86` and `x86_64` Windows builds now use BoringSSL's assembly implementations and require NASM.
+- `boring` no longer depends on `libc`, allowing `wasm32-unknown-unknown` builds against a WebAssembly build of BoringSSL.
+- Apple `arm64e` targets are now supported.
+
+- 2026-12-14 Check *_set_ex_data failure instead of leaking the value
+- 2026-12-15 Require an OCSP response in credential setter
+- 2026-12-13 Add X.509 support to SslCredential
+- 2026-12-11 openssl-rust API compat
+- 2026-12-11 Fallible clone for X509Revoked
+- 2026-12-11 Check ASN1_INTEGER_dup failure
+- 2026-12-11 Safer uninit CryptoBufferMut
+- 2026-12-09 Add public CryptoBuffer abstraction
+- 2026-12-10 Fix Windows GNU CI toolchain paths
+- 2026-12-09 boring: support upstream BoringSSL's static inline SHA helpers
+- 2026-12-09 boring-sys: add BORING_BSSL_NO_LINK for externally linked BoringSSL
+- 2026-08-14 Add SLH-DSA support
+- 2026-12-08 Allow bindgen's manual division
+- 2026-12-07 Bump deps
+- 2026-12-07 Cargo lint
+- 2026-12-08 Document NASM requirement for Windows builds
+- 2026-12-08 Support arm64e Apple targets
+- 2026-12-08 Derive ML-DSA algorithms from key variants
+- 2026-12-06 Remove the libc dependency
+- 2026-12-08 Distinguish valid unformattable relative OIDs
+- 2026-12-07 Test AES-GCM-SIV against RFC vectors
+- 2026-12-08 Test compliance policy effects
+- 2026-12-08 Reuse CipherIv for ticket IVs
+- 2026-12-08 Correct X.509 handling for buffer contexts
+- 2026-12-08 Clarify DTLS message callback documentation
+- 2026-12-08 Fix patch fallback without Git
+- 2026-12-07 Prefer time_t re-exported from sys crate
+- 2026-12-07 Bind Windows timeval from system headers
+- 2026-12-07 Restore deterministic session timeout test
+- 2026-12-07 set0 + into_ptr() would leak on error
+- 2026-12-07 into_ptr gotcha in add_extra_chain_cert
+- 2026-12-07 Use c_ types from std::os::raw
+- 2026-12-07 Limit safe ticket handlers to AES-CBC
+- 2026-12-07 Finalize builder-generated CRLs through parsing
+- 2026-12-07 Simplify git vs patch detection
+- 2026-12-07 Make CBB references affine
+- 2026-12-07 Normalize 32-bit Windows CMake processor
+- 2026-12-07 Split mock clock and session timeout tests
+- 2026-12-07 Run Windows GNU tests in CI
+- 2026-12-07 Enable assembly for supported Windows cross-builds
+- 2026-12-07 Disable unused BoringSSL test targets
+- 2026-12-07 Read features from Cargo's build-script environment
+- 2026-12-07 Centralize built-in CMake toolchain selection
+- 2026-12-07 Preserve Android toolchain paths as PathBuf
+- 2026-12-07 Simplify MSVC runtime selection
+- 2026-12-07 Unify Apple platform CMake configuration
+- 2026-12-07 Derive Apple CMake settings from target configuration
+- 2026-12-07 Remove obsolete Apple compiler flags
+- 2026-12-07 Name ignored external toolchain variables
+- 2026-12-07 Apply configured sysroots to native CMake builds
+- 2026-12-07 Track custom CMake toolchain presence
+- 2026-11-28 Don't depend on git for patching files
+- 2026-12-07 Add safe session ticket key handler
+- 2026-12-07 Move ticket key callback into dedicated module
+- 2026-12-07 Add constructors for cipher and HMAC contexts
+- 2026-12-04 Add CBB wrappers and format trust anchor IDs
+- 2026-12-05 Expose AES-GCM-SIV AEAD algorithms
+- 2026-12-04 Expose all BoringSSL compliance policies
+- 2026-12-04 Add typed TLS 1.3 cipher list APIs
+- 2026-12-04 Improve SslCipherId debug output
+- 2026-12-07 Make X509StoreRef::objects unsafe
+- 2026-12-07 Guard fallible certificate store mutation
+- 2026-12-07 Return errors from fallible X.509 APIs
+- 2026-12-07 Add ASN.1 string type access
+- 2026-12-07 Add safe TLS message callback wrapper
+- 2026-12-07 Add aliases for fixed-size public API arrays
+- 2026-12-04 Fix mock clock portability
+- 2026-12-04 Make TLS session timeout test deterministic
+- 2026-10-23 Add X.509 path length rollover regression test
+- 2026-12-04 Add X.509 certificate revocation list support
+- 2026-12-03 Add typed signed certificate timestamp list APIs
+- 2026-12-04 Add trust anchor identifier APIs
+- 2026-12-04 Add typed ALPN protocol list APIs
+- 2026-12-04 Use bounded EVP cipher output APIs
+- 2026-12-03 Expose TLS signing algorithm preferences
+- 2026-12-03 Add TLS session resumption APIs
+- 2026-12-03 Expose X.509 public key bit strings
+- 2026-12-03 Add typed SSL cipher identifiers
+- 2026-12-03 Add SslContextBuilder::verify_param_mut
+- 2026-11-23 Ssl::new v4 compat
+- 2026-12-03 Use BIO_mem_contents for memory BIO buffers
+- 2026-11-24 Annotate private key method table lifetime
+- 2026-11-30 Make ex-data indices auto-trait neutral
+- 2026-11-30 Fix callback lookup after SSL context swaps
+- 2026-11-30 Harden FFI slice construction
+- 2026-12-02 Preserve session contexts for raw SSL objects
+- 2026-12-02 Expose signature key types and modern key IDs
+- 2026-12-02 Fix memory leak on error path
+- 2026-12-01 Make test certificate generation reproducible
+- 2026-12-01 Document v4 release artifacts
+- 2026-12-01 Address v4 release review feedback
+- 2026-12-01 Support releases from v4.x
+
+5.6.1
+- 2026-11-27 Fix async TLS write shutdown across polls
+- 2026-11-26 Renew tokio-boring test certificate
+
+5.6.0
+- 2026-11-19 Fix credential private key method callbacks
+- 2026-11-19 Add SSL credential access APIs
+
+5.5.1
+- 2026-11-17 Fix X509VerifyParamRef::set_time on 32-bit musl targets
+- 2026-11-10 docs: clarify BoringSSL cipher list configuration
+
+5.5.0
+- 2026-11-09 Add release preparation tooling
+- 2026-11-09 Remove obsolete publishing script
+- 2026-11-09 Fix Cargo.lock for the full 5.4.0 workspace
+- 2026-11-04 Add reusable Tokio TLS client connector
+- 2026-11-03 tokio-boring: record when the stream was first read
+- 2026-11-06 Pin the 5.4.0 Cargo dependency resolution
+- 2026-11-06 Fix crates.io release dispatch requests (#551)
+- 2026-11-04 fix(ci): Do not fail build on false-positive `stringop-overflow` warning
+
 5.4.0
 - 2026-10-30 Add unchecked DER certificate setters
 - 2026-10-28 Update to boringssl 0.20261020.0 with ML-DSA by default
@@ -2517,4 +2643,3 @@
 - 2011-12-15 Refactored code to use core::*
 - 2011-12-15 Add manifest for rust-pkg.
 - 2011-12-15 Initial commit.
-

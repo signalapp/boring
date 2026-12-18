@@ -8,8 +8,14 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::{io, iter};
 use tokio::net::TcpListener;
+
+mod common;
+
+use common::cert_fixture;
 
 #[tokio::test]
 async fn google() {
@@ -72,6 +78,9 @@ async fn localhost() {
     let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
 
     ssl.set_ca_file("tests/test/root-ca.pem").unwrap();
+    ssl.cert_store_mut()
+        .verify_param_mut()
+        .set_time(cert_fixture::VERIFY_TIME);
 
     use std::fs::File;
     use std::io::Write;
@@ -81,7 +90,17 @@ async fn localhost() {
         let _ = writeln!(&file, "{line}");
     });
 
-    let ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
+    let callback_count = Arc::new(AtomicUsize::new(0));
+    let mut ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
+    ssl.set_callback({
+        let callback_count = Arc::clone(&callback_count);
+        move |_, uri| {
+            assert_eq!(uri.host(), Some("foobar.com"));
+            assert_eq!(uri.port_u16(), Some(port));
+            callback_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    });
     let client = Client::builder(TokioExecutor::new()).build::<_, Empty<Bytes>>(ssl);
 
     for _ in 0..3 {
@@ -93,11 +112,13 @@ async fn localhost() {
         let mut body = BodyStream::new(resp.into_body());
         while body.next().await.transpose().unwrap().is_some() {}
     }
+
+    assert_eq!(callback_count.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]
 async fn alpn_h2() {
-    use boring::ssl::{self, AlpnError};
+    use boring::ssl::{AlpnError, AlpnProtocolList};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -111,8 +132,11 @@ async fn alpn_h2() {
         acceptor
             .set_private_key_file("tests/test/key.pem", SslFiletype::PEM)
             .unwrap();
-        acceptor.set_alpn_select_callback(|_, client| {
-            ssl::select_next_proto(b"\x02h2", client).ok_or(AlpnError::NOACK)
+        let supported = AlpnProtocolList::new(&[b"h2"]).unwrap();
+        acceptor.set_alpn_protocol_list_callback(move |_, client| {
+            supported
+                .select_list_preferred(client)
+                .ok_or(AlpnError::NOACK)
         });
         let acceptor = acceptor.build();
 
@@ -141,6 +165,9 @@ async fn alpn_h2() {
     let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
 
     ssl.set_ca_file("tests/test/root-ca.pem").unwrap();
+    ssl.cert_store_mut()
+        .verify_param_mut()
+        .set_time(cert_fixture::VERIFY_TIME);
 
     let mut ssl = HttpsConnector::with_connector(connector, ssl).unwrap();
 

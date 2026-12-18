@@ -100,8 +100,6 @@ extern crate bitflags;
 #[macro_use]
 extern crate foreign_types;
 extern crate boring_sys as ffi;
-extern crate libc;
-
 #[cfg(test)]
 extern crate hex;
 
@@ -117,6 +115,8 @@ use crate::error::ErrorStack;
 mod macros;
 
 mod bio;
+mod cbb;
+pub mod crypto_buffer;
 #[macro_use]
 mod util;
 pub mod aead;
@@ -152,6 +152,8 @@ pub mod rand;
 pub mod rsa;
 pub mod sha;
 pub mod sign;
+#[cfg(feature = "slhdsa")]
+pub mod slhdsa;
 pub mod srtp;
 pub mod ssl;
 pub mod stack;

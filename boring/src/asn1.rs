@@ -26,10 +26,10 @@
 //! ```
 use crate::ffi;
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::{c_int, c_long, time_t};
 use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fmt;
+use std::os::raw::{c_int, c_long};
 use std::ptr;
 use std::slice;
 use std::str;
@@ -353,14 +353,11 @@ impl Asn1Time {
 
     /// Creates a new time from the specified `time_t` value
     #[corresponds(ASN1_TIME_set)]
-    pub fn from_unix(time: time_t) -> Result<Asn1Time, ErrorStack> {
+    pub fn from_unix(time: ffi::time_t) -> Result<Asn1Time, ErrorStack> {
         ffi::init();
 
         unsafe {
-            // for higher musl version, need to convert i32 to i64
-            // https://github.com/rust-lang/libc/issues/1848
-            #[allow(clippy::useless_conversion)]
-            let handle = cvt_p(ffi::ASN1_TIME_set(ptr::null_mut(), time.into()))?;
+            let handle = cvt_p(ffi::ASN1_TIME_set(ptr::null_mut(), time))?;
             Ok(Asn1Time::from_ptr(handle))
         }
     }
@@ -459,6 +456,13 @@ foreign_type_and_impl_send_sync! {
 }
 
 impl Asn1StringRef {
+    /// Returns the ASN.1 type of this string.
+    #[corresponds(ASN1_STRING_type)]
+    #[must_use]
+    pub fn type_(&self) -> Asn1Type {
+        Asn1Type::from_raw(unsafe { ffi::ASN1_STRING_type(self.as_ptr()) })
+    }
+
     /// Converts the ASN.1 underlying format to UTF8
     ///
     /// ASN.1 strings may utilize UTF-16, ASCII, BMP, or UTF8.  This is important to
@@ -491,6 +495,7 @@ impl Asn1StringRef {
             if ptr.is_null() {
                 return &[];
             }
+            // SAFETY: the null case is handled above and `self` owns `len` bytes.
             slice::from_raw_parts(ptr, self.len())
         }
     }
@@ -518,10 +523,18 @@ impl fmt::Debug for Asn1StringRef {
     }
 }
 
+unsafe fn asn1_integer_checked_dup(int: *const ffi::ASN1_INTEGER) -> *mut ffi::ASN1_INTEGER {
+    unsafe {
+        let ptr = ffi::ASN1_INTEGER_dup(int);
+        assert!(!ptr.is_null());
+        ptr
+    }
+}
+
 foreign_type_and_impl_send_sync! {
     type CType = ffi::ASN1_INTEGER;
     fn drop = ffi::ASN1_INTEGER_free;
-    fn clone = ffi::ASN1_INTEGER_dup;
+    fn clone = asn1_integer_checked_dup;
 
     /// Numeric representation
     ///
@@ -674,6 +687,7 @@ impl Asn1BitStringRef {
             if ptr.is_null() {
                 return &[];
             }
+            // SAFETY: the null case is handled above and `self` owns `len` bytes.
             slice::from_raw_parts(ptr, self.len())
         }
     }
@@ -855,6 +869,7 @@ mod tests {
         let string_ref: &Asn1StringRef = time_ref.as_ref();
 
         assert_eq!(string_ref.as_slice(), b"99991231235959Z");
+        assert_eq!(string_ref.type_(), Asn1Type::GENERALIZEDTIME);
     }
 
     #[test]

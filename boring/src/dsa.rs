@@ -6,10 +6,10 @@
 //! without the private key.
 
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::c_uint;
 use openssl_macros::corresponds;
 use std::fmt;
 use std::mem;
+use std::os::raw::c_uint;
 use std::ptr;
 
 use crate::bn::{BigNum, BigNumRef};
@@ -249,7 +249,7 @@ impl Dsa<Public> {
         public_key_from_der,
         Dsa<Public>,
         ffi::d2i_DSA_PUBKEY,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 
     /// Create a new DSA key with only public components.
