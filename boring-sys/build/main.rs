@@ -222,15 +222,6 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
             .define("CMAKE_ASM_COMPILER_TARGET", &config.target);
     }
 
-    if !config.features.fips {
-        if let Some(cc) = &config.env.cc {
-            boringssl_cmake.define("CMAKE_C_COMPILER", cc);
-        }
-        if let Some(cxx) = &config.env.cxx {
-            boringssl_cmake.define("CMAKE_CXX_COMPILER", cxx);
-        }
-    }
-
     if let Some(toolchain) = &config.env.compiler_external_toolchain {
         boringssl_cmake
             .define("CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN", &toolchain.value)
@@ -312,6 +303,17 @@ fn get_boringssl_cmake_config(config: &Config) -> cmake::Config {
             toolchain_file.display()
         );
         boringssl_cmake.define("CMAKE_TOOLCHAIN_FILE", toolchain_file);
+    } else {
+        // Make sure not to set CMAKE_C_COMPILER if we have a toolchain file, CMake can do weird
+        // things in that case.
+        if !config.features.fips {
+            if let Some(cc) = &config.env.cc {
+                boringssl_cmake.define("CMAKE_C_COMPILER", cc);
+            }
+            if let Some(cxx) = &config.env.cxx {
+                boringssl_cmake.define("CMAKE_CXX_COMPILER", cxx);
+            }
+        }
     }
 
     boringssl_cmake
